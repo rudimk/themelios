@@ -291,8 +291,23 @@ drift — only this prose can, and only reading it against a run catches that.
   handshake carrying data. The plan asked for a *host-to-guest* ping, which is not
   available on either architecture — slirp has no inbound ICMP route — so the ping runs
   outbound, over the same stack.
-- **8.8–8.9 — the Linux personality** on the aarch64 syscall table (`asm-generic/unistd.h`),
-  which is a second table rather than a tweak.
+- **8.8 — the Linux personality stops naming an architecture** (done, amd64-only, retires
+  nothing by design). The syscall numbers became one named per-arch table (`linux::nr`);
+  they had been 27 named constants in `linux/syscall.rs` plus **twelve bare numeric
+  literals** as match arms in `linux/fs.rs`. The literals were the risk: that dispatcher
+  ends in `_ => return None`, meaning "not a filesystem syscall, try the next one", so a
+  wrong number there fails silently rather than loudly. The table was generated from the
+  old definitions rather than retyped, cross-checked against an independent copy of
+  Linux's x86_64 table, and mutation-tested.
+
+  Also parameterized the ELF loader's `e_machine` check — its one genuinely arch-specific
+  value — and routed the last direct architecture call out of the module: `linux/thread.rs`
+  was calling `swapgs` to undo the syscall entry's GS swap on paths that never reach the
+  exit stub. Left in place, that would have forced 8.9 to modify amd64 code inside a
+  sub-phase meant to be aarch64-only.
+- **8.9 — the aarch64 Linux table** (`asm-generic/unistd.h`), which is a second table
+  rather than a tweak: `openat` is 257 on x86_64 and 56 on aarch64, and `open`, `fstat`
+  and `lseek` do not exist in the generic table at all.
 - **8.10 — containers and the management API** — the parity gate.
 
 The transport work goes first, ahead of EL0, even though EL0 holds the larger unknown: the

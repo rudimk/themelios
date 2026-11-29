@@ -1060,6 +1060,40 @@ constants it replaced (diff the list); `linux/` contains zero `r`-prefixed regis
 `_ => return None` rather than failing loudly, so extraction must be mechanical and
 reviewed against the trailing comments, not retyped.
 
+---
+
+**OUTCOME — 8.8 COMPLETE.** Retires nothing, as designed. amd64 55/55, 0 skipped; aarch64
+unchanged at 42/55.
+
+* **Right about the riskiest unknown, and the mitigation it prescribed was the right one.**
+  The `fs.rs` literals were the dangerous half for exactly the stated reason. Extraction was
+  mechanical (generated from the old definitions, never retyped) and then cross-checked
+  against an independently written copy of `syscall_64.tbl` — 38/38, both directions. The
+  external check matters: diffing an extraction against its own source proves only
+  consistent copying.
+* **Mutation-tested** rather than trusted: `SYS_WRITE = 999` fails the suite with
+  `test_container_logs: container stdout was not captured`, which is the silent-misroute
+  failure this entry predicted, observed.
+* **Badly wrong about the size.** The headline item — 76 register references renamed — was
+  **already done** by 8.4c's `arch::syscall` facade, three sub-phases early and not as a
+  listed deliverable. Roughly a third of what this entry describes remained. Two lessons:
+  a sub-phase that delivers something another sub-phase had planned should strike it from
+  the later entry, and an estimate written before the intervening work is not evidence.
+* **Silent on the one thing that would have broken invariant 8.** `linux/thread.rs` called
+  `arch::x86_64::cpu::swapgs` directly, from two no-return paths. Un-gating `mod linux`
+  without first abstracting that would have forced 8.9 — an aarch64-only sub-phase — to
+  modify amd64 code. It is now `arch::syscall::unwind_entry_state()`, with the aarch64 side
+  an explained no-op (`TPIDR_EL1` is rewritten every context switch, so nothing needs
+  undoing).
+* The counts in this entry were close but not exact: 27 named constants (as written), **12**
+  `fs.rs` literals (as written), **38** after merging — `close` appeared in both lists.
+
+**For 8.9, recorded in `linux/nr.rs` so it is read where the work happens:** assert the two
+tables differ (nothing catches a copied file, and the failure is silent); and
+`SYS_ARCH_PRCTL` has no aarch64 counterpart, so its `syscall.rs` arm will not compile
+against the generic table and needs a `cfg` or a sentinel that cannot collide with a real
+number.
+
 #### 8.9 — The aarch64 Linux table
 
 Deliver: the `asm-generic/unistd.h` numbers (verified list in grounding); **the full `*at`
@@ -1242,7 +1276,7 @@ The 39 entries, assigned. This table is the phase's progress bar and must sum to
 | ✅ **8.5 libthemelios + smokes** | **4** | **29** | **26** |
 | ✅ **8.6 storage** | **6** (as projected) | **35** | **20** |
 | ✅ **8.7 networking** | **7** (as projected) | **42** | **13** |
-| 8.8 Linux dispatcher (amd64) | 0 | 42 | 13 |
+| ✅ 8.8 Linux dispatcher (amd64) | 0 (by design) | **42** | **13** |
 | 8.9 aarch64 Linux table | 4 | 46 | 9 |
 | **8.10 containers + mgmt** | **7** | **53** | **2** |
 | reframed, not ported | 2 | 55 | 0 |
