@@ -841,6 +841,30 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     }
 }
 
+/// Undo the per-CPU-base swap the syscall entry performed, for a path that will **not**
+/// return through the exit stub.
+///
+/// On x86_64 the syscall entry does `swapgs` so the kernel can reach `PerCpu` through
+/// `gs:`, and the exit stub swaps it back. A Linux syscall that never returns —
+/// `exit`/`exit_group`, which block or kill the task — skips that stub, so the swap has to
+/// be undone by hand or the next ring transition runs with the two GS bases crossed.
+///
+/// That is not hypothetical: Phase 4.5 root-caused a stale-GS bug of exactly this family,
+/// where an interrupt in ring 3 could context-switch with the user GS base live.
+///
+/// # Safety
+///
+/// Must be called exactly once, on a path that entered through the syscall stub and will
+/// not return through its exit. Calling it twice without an intervening ring transition
+/// re-crosses the bases, which is the bug it exists to prevent.
+#[inline(always)]
+pub unsafe fn unwind_entry_state() {
+    // SAFETY: the caller guarantees one call on a no-return syscall path; single-core.
+    unsafe {
+        crate::arch::x86_64::cpu::swapgs();
+    }
+}
+
 // --- Filesystem syscall dispatch ---
 //
 // These thin handlers validate and copy user pointers, then delegate to the

@@ -11,6 +11,12 @@
 //! [`rootfs_mount`]: crate::process::rootfs_mount
 
 use crate::arch::syscall::{copy_from_user, copy_to_user, user_range_ok, SyscallFrame};
+// The Linux syscall numbers for this architecture. Until 8.8 the dispatcher below matched
+// on bare literals with the name only in a trailing comment — and this dispatcher ends in
+// `_ => return None`, meaning "not a filesystem syscall, try the next dispatcher", so a
+// wrong number here does not fail: the call silently stops being a filesystem call. Named
+// constants make a wrong one a build error instead.
+use super::nr::*;
 use crate::process::{self, LinuxFd};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -113,18 +119,18 @@ fn read_user_path(ptr: u64, cwd: &str) -> Option<String> {
 pub fn dispatch(num: u64, frame: &SyscallFrame) -> Option<u64> {
     let pid = crate::sched::current_process_id();
     let r = match num {
-        0 => sys_read(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),   // read
-        1 => sys_write(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),  // write
-        2 => sys_openat(pid, AT_FDCWD, frame.arg0(), frame.arg1()),          // open
-        3 => sys_close(pid, frame.arg0() as i32),                         // close
-        5 => sys_fstat(pid, frame.arg0() as i32, frame.arg1()),              // fstat
-        8 => sys_lseek(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),   // lseek
-        79 => sys_getcwd(pid, frame.arg0(), frame.arg1()),                   // getcwd
-        80 => sys_chdir(pid, frame.arg0()),                               // chdir
-        217 => sys_getdents64(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()), // getdents64
-        257 => sys_openat(pid, frame.arg0() as i64, frame.arg1(), frame.arg2()),     // openat
-        262 => sys_newfstatat(pid, frame.arg0() as i64, frame.arg1(), frame.arg2()), // newfstatat
-        267 => err(EINVAL), // readlinkat: no symlinks surfaced in 5.2
+        SYS_READ => sys_read(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),   // read
+        SYS_WRITE => sys_write(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),  // write
+        SYS_OPEN => sys_openat(pid, AT_FDCWD, frame.arg0(), frame.arg1()),          // open
+        SYS_CLOSE => sys_close(pid, frame.arg0() as i32),                         // close
+        SYS_FSTAT => sys_fstat(pid, frame.arg0() as i32, frame.arg1()),              // fstat
+        SYS_LSEEK => sys_lseek(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),   // lseek
+        SYS_GETCWD => sys_getcwd(pid, frame.arg0(), frame.arg1()),                   // getcwd
+        SYS_CHDIR => sys_chdir(pid, frame.arg0()),                               // chdir
+        SYS_GETDENTS64 => sys_getdents64(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()), // getdents64
+        SYS_OPENAT => sys_openat(pid, frame.arg0() as i64, frame.arg1(), frame.arg2()),     // openat
+        SYS_NEWFSTATAT => sys_newfstatat(pid, frame.arg0() as i64, frame.arg1(), frame.arg2()), // newfstatat
+        SYS_READLINKAT => err(EINVAL), // readlinkat: no symlinks surfaced in 5.2
         _ => return None,
     };
     Some(r)

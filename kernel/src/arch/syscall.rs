@@ -193,3 +193,15 @@ pub use crate::arch::aarch64::syscall::SyscallFrame;
 pub(crate) use crate::arch::uaccess::{
     copy_from_user, copy_to_user, user_range_ok, FS_MAX_XFER,
 };
+
+// Added in 8.8, so `crate::linux` can leave a no-return syscall path without naming an
+// architecture. It was calling `arch::x86_64::cpu::swapgs` directly from two sites in
+// `linux/thread.rs` — the last direct arch reference in that module, and the one that
+// would otherwise have forced 8.9 to touch amd64 inside a sub-phase that is supposed to be
+// aarch64-only. See each architecture's implementation; the aarch64 one is deliberately
+// empty and explains why.
+#[cfg(target_arch = "x86_64")]
+pub(crate) use crate::arch::x86_64::syscall::unwind_entry_state;
+#[cfg(target_arch = "aarch64")]
+#[allow(unused_imports)]
+pub(crate) use crate::arch::aarch64::syscall::unwind_entry_state;

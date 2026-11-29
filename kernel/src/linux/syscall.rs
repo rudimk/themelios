@@ -22,6 +22,11 @@
 //! threads + `futex` are 5.3. Everything unimplemented returns `-ENOSYS`.
 
 use crate::arch::syscall::{copy_from_user, copy_to_user, user_range_ok, SyscallFrame};
+// The Linux syscall numbers moved to `super::nr` in 8.8, where they are labelled as
+// x86_64's and sit beside the aarch64 table 8.9 adds. They were 27 named constants here
+// and twelve bare literals in `fs.rs`; see `nr`'s module docs for why the literals were
+// the hazardous half.
+use super::nr::*;
 use crate::mm::addr::VirtAddr;
 use crate::mm::page_table::PageFlags;
 use crate::process::{self, LINUX_BRK_BASE, LINUX_MMAP_BASE};
@@ -29,36 +34,9 @@ use crate::process::{self, LINUX_BRK_BASE, LINUX_MMAP_BASE};
 extern crate alloc;
 
 // --- Linux x86-64 syscall numbers (the subset we handle) ---
-const SYS_CLOSE: u64 = 3;
-const SYS_MMAP: u64 = 9;
-const SYS_MPROTECT: u64 = 10;
-const SYS_MUNMAP: u64 = 11;
-const SYS_BRK: u64 = 12;
-const SYS_RT_SIGACTION: u64 = 13;
-const SYS_RT_SIGPROCMASK: u64 = 14;
-const SYS_IOCTL: u64 = 16;
-const SYS_WRITEV: u64 = 20;
 /// `socket(2)` — deliberately denied for containers (see the dispatch arm).
-const SYS_SOCKET: u64 = 41;
 /// `wait4(2)` — no parent/child linkage exists, so it reports "no children".
-const SYS_WAIT4: u64 = 61;
 /// `kill(2)` — a process may only signal itself (no cross-process signal cap).
-const SYS_KILL: u64 = 62;
-const SYS_SCHED_YIELD: u64 = 24;
-const SYS_CLONE: u64 = 56;
-const SYS_FUTEX: u64 = 202;
-const SYS_GETPID: u64 = 39;
-const SYS_EXIT: u64 = 60;
-const SYS_GETUID: u64 = 102;
-const SYS_GETGID: u64 = 104;
-const SYS_GETEUID: u64 = 107;
-const SYS_GETEGID: u64 = 108;
-const SYS_ARCH_PRCTL: u64 = 158;
-const SYS_GETTID: u64 = 186;
-const SYS_CLOCK_GETTIME: u64 = 228;
-const SYS_EXIT_GROUP: u64 = 231;
-const SYS_SET_TID_ADDRESS: u64 = 218;
-const SYS_GETRANDOM: u64 = 318;
 
 // --- errno values (negated on return) ---
 const EPERM: i64 = 1;
