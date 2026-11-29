@@ -121,6 +121,11 @@ pub fn dispatch(num: u64, frame: &SyscallFrame) -> Option<u64> {
     let r = match num {
         SYS_READ => sys_read(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),   // read
         SYS_WRITE => sys_write(pid, frame.arg0() as i32, frame.arg1(), frame.arg2()),  // write
+        // x86_64 only: the `asm-generic` table aarch64 uses has no `open`, only `openat`
+        // — see `nr/aarch64.rs`. A `cfg` rather than a sentinel number, because a sentinel
+        // that cannot collide with a real syscall would still leave this arm reachable by a
+        // guest passing that value.
+        #[cfg(target_arch = "x86_64")]
         SYS_OPEN => sys_openat(pid, AT_FDCWD, frame.arg0(), frame.arg1()),          // open
         SYS_CLOSE => sys_close(pid, frame.arg0() as i32),                         // close
         SYS_FSTAT => sys_fstat(pid, frame.arg0() as i32, frame.arg1()),              // fstat
@@ -236,8 +241,12 @@ fn sys_write(pid: process::ProcessId, fd: i32, buf: u64, len: u64) -> u64 {
         }
         return match copy_from_user(buf, n) {
             Some(data) => {
-                // Route to the container's capture buffer + serial (Phase 6.2).
-                crate::container::registry::write_stdout(pid, &data);
+                // Route to the container's capture buffer + serial (Phase 6.2), or to
+                // serial alone on aarch64 until 8.10 un-gates `mod container`. Shared with
+                // `writev` through one helper since 8.9, rather than each site naming the
+                // registry and needing its own `cfg`.
+                let _ = pid;
+                super::syscall::console_write(&data);
                 n as u64
             }
             None => err(EFAULT),

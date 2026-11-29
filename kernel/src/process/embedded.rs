@@ -88,39 +88,38 @@ pub static NET_SERVER: &[u8] = server_blob!("net-server.bin");
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static ELF_SMOKE: &[u8] = server_blob!("elf-smoke.elf");
 
-// --- The Linux-personality smoke ELFs: x86_64 only ---
+// --- The Linux-personality smoke ELFs: both architectures as of Phase 8.9 ---
 //
-// `xtask`'s `SERVER_ELFS_ARM64` stages exactly one detached ELF for aarch64 (`elf-smoke`,
-// which speaks the native ABI). The five below issue Linux syscalls by their x86_64
-// numbers, and `mod linux` — which holds both the personality and the ELF loader — is
-// x86-gated until Phase 8.9. Embedding them here on aarch64 would fail the build outright:
-// the files do not exist in `target/servers/arm64/`.
+// These five were `#[cfg(target_arch = "x86_64")]` from 5.1 to 8.8, mirroring
+// `xtask`'s `SERVER_ELFS_ARM64`, which staged only `elf-smoke` for aarch64 because the
+// other five issued Linux syscalls by their **x86_64** numbers against a `mod linux` that
+// was itself x86-gated. The `#[cfg]` was never a policy choice — it was that list,
+// expressed where the blobs are consumed, and embedding a blob aarch64 did not stage would
+// have failed the kernel build on a missing file.
 //
-// So the `#[cfg]` is not a policy choice, it is the same list as `SERVER_ELFS_ARM64`,
-// expressed where the blobs are consumed. The two must move together in 8.9.
+// 8.9 moved both together, as the note here said it must: `nr/aarch64.rs` gives the kernel
+// the aarch64 table, each crate gained an aarch64 `_start` written against it, and
+// `SERVER_ELFS_ARM64` now stages all six. So the gates are gone and the four tests these
+// back run on both architectures.
 
 /// Phase 5.1 Linux-personality smoke-test binary — a real ELF that speaks the
 /// **Linux** syscall ABI, run by `test_linux_exec`.
-#[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static LINUX_SMOKE: &[u8] = server_blob!("linux-smoke.elf");
 
 /// Phase 5.2 Linux FS-syscall smoke-test binary — opens/reads a file from its
 /// container rootfs and checks path clamping, run by `test_linux_fs`.
-#[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static FS_SMOKE: &[u8] = server_blob!("fs-smoke.elf");
 
 /// Phase 5.3 Linux threads/futex smoke-test binary — clones a thread and joins it
 /// via futex, run by `test_linux_threads`.
-#[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static THREADS_SMOKE: &[u8] = server_blob!("threads-smoke.elf");
 
 /// Phase 5.7 container-isolation smoke-test binary — as a container `/init`,
 /// proves the rootfs `..` clamp is live (byte-matched escape read) and that
 /// `socket()` is denied with `-EPERM`, run by `test_container_isolation`.
-#[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static ISOLATION_SMOKE: &[u8] =
     server_blob!("isolation-smoke.elf");
@@ -129,7 +128,6 @@ pub static ISOLATION_SMOKE: &[u8] =
 /// container `/init`, proves it can read its own `/only` but cannot open a
 /// `/host_secret` that exists at the shared mount root. Run by
 /// `test_container_confinement`.
-#[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static CONFINE_SMOKE: &[u8] = server_blob!("confine-smoke.elf");
 
@@ -171,18 +169,13 @@ const fn elf_machine(image: &[u8]) -> u16 {
     (image[18] as u16) | ((image[19] as u16) << 8)
 }
 
-// `elf-smoke` is embedded on both architectures, so this one assertion is the only part of
-// the check that is live on aarch64 — and it is the part that matters there, since it is
-// the only ELF an arm64 kernel carries.
+// All six are embedded on both architectures as of 8.9, so all six assertions are live on
+// both. From 8.5c to 8.8 only this first one was live on aarch64, `elf-smoke` being the
+// only ELF an arm64 kernel carried.
 const _: () = assert!(elf_machine(ELF_SMOKE) == EXPECTED_E_MACHINE);
 
-#[cfg(target_arch = "x86_64")]
 const _: () = assert!(elf_machine(LINUX_SMOKE) == EXPECTED_E_MACHINE);
-#[cfg(target_arch = "x86_64")]
 const _: () = assert!(elf_machine(FS_SMOKE) == EXPECTED_E_MACHINE);
-#[cfg(target_arch = "x86_64")]
 const _: () = assert!(elf_machine(THREADS_SMOKE) == EXPECTED_E_MACHINE);
-#[cfg(target_arch = "x86_64")]
 const _: () = assert!(elf_machine(ISOLATION_SMOKE) == EXPECTED_E_MACHINE);
-#[cfg(target_arch = "x86_64")]
 const _: () = assert!(elf_machine(CONFINE_SMOKE) == EXPECTED_E_MACHINE);

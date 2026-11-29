@@ -343,21 +343,26 @@ const SERVER_ELFS_X86: &[&str] = &[
     "confine-smoke",    // 6.1b rootfs-confinement test
 ];
 
-/// The detached smoke crates that build for **aarch64** — one of the six, so far.
+/// The detached smoke crates that build for **aarch64** — all six, as of Phase 8.9.
 ///
 /// `elf-smoke` speaks the native ThemeliOS ABI and got its aarch64 `_start` in 8.5c. The
-/// other five issue **Linux personality** syscalls — `arch_prctl`, `brk`, `mmap`, `write`,
-/// `exit_group`, by their x86_64 Linux numbers — and `mod linux` is `#[cfg]`'d to x86_64.
-/// The aarch64 Linux table is Phase 8.9, and their `_start` routines move there with it:
-/// writing them now would be assembly that cannot execute, against a syscall table that
-/// does not exist, which 8.9 would then rewrite.
+/// other five issue **Linux personality** syscalls, and until 8.9 they did so by their
+/// x86_64 Linux numbers against a `mod linux` that was `#[cfg]`'d to x86_64. 8.9 built the
+/// aarch64 number table (`kernel/src/linux/nr/aarch64.rs`) and wrote their aarch64 `_start`
+/// routines against it, so all six build and run here now.
 ///
-/// `elf-smoke` is built here even though the aarch64 kernel cannot yet *load* it — the ELF
-/// loader also lives in `mod linux`. Two things make that worth doing rather than
-/// speculative: it keeps the port from bit-rotting silently between now and 8.9, and it is
-/// the only caller of `expected_e_machine`'s aarch64 arm and of `EM_AARCH64`, which a
-/// review of 8.5a found were dead code reachable from nothing.
-const SERVER_ELFS_ARM64: &[&str] = &["elf-smoke"];
+/// Their aarch64 blocks take the syscall numbers from that kernel table as `const`
+/// operands rather than spelling them out, which is why this list and the table cannot
+/// drift: a number that is wrong in the table is wrong in one place and fails a test, and
+/// a number that is wrong only in a payload is no longer expressible.
+const SERVER_ELFS_ARM64: &[&str] = &[
+    "elf-smoke",
+    "linux-smoke",
+    "fs-smoke",
+    "threads-smoke",
+    "isolation-smoke",
+    "confine-smoke",
+];
 
 /// The detached smoke crates to build for a given kernel target.
 fn server_elfs(kernel_target: &str) -> &'static [&'static str] {
@@ -1825,11 +1830,27 @@ fn cmd_arm64_shell_smoke(_args: &[String]) {
     let limine_dir = ensure_limine(&root);
     let (esp, code, vars) = prepare_aarch64_boot(&root, &kernel, &limine_dir);
 
-    // Unlike the test path, the ext2 image is **not** regenerated here. Nothing in
-    // `SHELL_DRIVE` mutates it — the one write goes to `/ovl.txt`, which lands in the
-    // overlay's RAM upper layer and evaporates with the machine — so this run is
-    // idempotent against a persistent disk and re-creating a 16 MiB image each time would
-    // buy nothing. `test_ext2_write` is the test that needs the reset, and it says so.
+    // **Regenerate the ext2 image, as the test path does** (8.9).
+    //
+    // This block previously argued the opposite, and the argument was sound when written:
+    // nothing in `SHELL_DRIVE` mutates the image — the one write goes to `/ovl.txt`, which
+    // lands in the overlay's RAM upper layer and evaporates with the machine — so the smoke
+    // is idempotent *against itself* and rebuilding 16 MiB each run bought nothing.
+    //
+    // What that reasoning missed is that idempotency is not a property of one command.
+    // `ensure_images` reuses whatever is on disk, so this smoke inherits the writes of
+    // whatever ran last, and 8.9 gave the suite a test that collides head-on:
+    // `test_linux_fs` stages `/hello.txt` with `THEMELIOS_FS_OK\n` on the ext2 volume,
+    // which is the very file the `cat /data/hello.txt` step asserts holds
+    // `Hello from ext2!`. Suite-then-smoke fails; smoke-then-suite passes. CI happens to
+    // use the passing order, which is the worst case — the breakage is real, latent, and
+    // would surface on a warm runner whose cached `target/` carries an image from the
+    // previous run, exactly the way `LIMINE_BRANCH` read as a pin while being a comment.
+    //
+    // So the smoke now starts from a pristine volume. A test that asserts on an image's
+    // original contents has to own the image's state, not hope nothing else wrote it.
+    let _ = fs::remove_file(data_image_path(&root));
+
     let scratch = ensure_scratch_disk(&root);
     let (squashfs, ext2) = ensure_images(&root);
 
@@ -3361,7 +3382,9 @@ mod tests {
     fn staged_set_is_complete() {
         for (target, elfs) in [
             ("x86_64-unknown-none", 6),
-            ("aarch64-unknown-none-softfloat", 1),
+            // Six on both as of 8.9, which wrote the five Linux-personality crates' aarch64
+            // `_start` routines; it was 1 from 8.5c to 8.8.
+            ("aarch64-unknown-none-softfloat", 6),
         ] {
             let staged = super::staged_artifacts(target);
             assert_eq!(
@@ -3380,25 +3403,34 @@ mod tests {
         }
     }
 
-    /// The five Linux-personality smoke crates must stay off the aarch64 list until 8.9.
+    /// Both architectures stage the same six smoke ELFs, as of Phase 8.9.
     ///
-    /// Not a restatement of the list: this asserts the *reason*. Adding one of them to
-    /// `SERVER_ELFS_ARM64` before the aarch64 Linux table exists would build a binary whose
-    /// syscalls the kernel cannot service, and the failure would surface as an unhandled
-    /// exception from EL0 rather than as anything naming the cause.
+    /// This test is the inverse of the one it replaces. Until 8.9 it asserted that the five
+    /// Linux-personality crates stayed *off* the aarch64 list, because adding one before
+    /// the aarch64 Linux table existed would build a binary whose syscalls the kernel
+    /// cannot service — surfacing as an unhandled exception from EL0 rather than as
+    /// anything naming the cause. 8.9 built that table and their `_start` routines, so the
+    /// property worth holding now is that the two lists do not diverge again. These crates
+    /// back six tests counted in the aarch64 ratchet — four retired in 8.9, two waiting on
+    /// 8.10 — and a crate quietly dropped from one list would not fail to build: the kernel
+    /// would embed a blob for the other architecture, or a test would pass by never running
+    /// its payload. Asserting list *equality* rather than membership is the point.
     #[test]
-    fn arm64_excludes_the_linux_personality_smokes() {
+    fn both_arches_stage_the_same_smoke_elfs() {
+        let x86 = super::server_elfs("x86_64-unknown-none");
         let arm = super::server_elfs("aarch64-unknown-none-softfloat");
         for name in [
+            "elf-smoke",
             "linux-smoke",
             "fs-smoke",
             "threads-smoke",
             "isolation-smoke",
             "confine-smoke",
         ] {
-            assert!(!arm.contains(&name), "{name} needs the Linux table (Phase 8.9)");
+            assert!(x86.contains(&name), "{name} missing from SERVER_ELFS_X86");
+            assert!(arm.contains(&name), "{name} missing from SERVER_ELFS_ARM64");
         }
-        assert!(arm.contains(&"elf-smoke"));
+        assert_eq!(x86.len(), arm.len(), "the two smoke-ELF lists have diverged");
     }
 }
 

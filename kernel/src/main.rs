@@ -196,7 +196,6 @@ mod net;
 
 /// Linux compatibility layer (Phase 5): ELF loader and, later, the Linux syscall
 /// personality that lets ThemeliOS run unmodified OCI container binaries.
-#[cfg(target_arch = "x86_64")]
 mod linux;
 
 /// Path resolution and the container-escape root clamp (`resolve_path`).

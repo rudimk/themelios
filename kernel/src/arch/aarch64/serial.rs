@@ -153,6 +153,27 @@ pub fn _print(args: fmt::Arguments) {
     }
 }
 
+/// Write raw bytes to the console, unchanged (Phase 8.9).
+///
+/// Distinct from [`_print`], and the distinction is the point: `_print` goes through
+/// `fmt::Write`, whose `write_str` takes `&str` and so can only carry valid UTF-8. A Linux
+/// program's `write(1, …)` is a **byte stream** — the ELF loader will hand this function
+/// whatever a container writes, and any byte above 0x7F routed through a `char` would be
+/// re-encoded as two UTF-8 bytes rather than emitted as itself.
+///
+/// Also skips the CRLF translation `write_str` does. The x86 counterpart
+/// (`container::registry::write_stdout` → `Serial::write_byte`) is byte-exact for the same
+/// reason, so this keeps the two architectures' stdout identical rather than nearly so.
+///
+/// Drops output if the UART is not yet installed, as `_print` does.
+pub fn write_bytes(bytes: &[u8]) {
+    if let Some(ref uart) = *SERIAL.lock() {
+        for &b in bytes {
+            uart.putc(b);
+        }
+    }
+}
+
 /// Enable PL011 receive interrupts. Called by the shell once it is ready to consume
 /// input; until then the UART is transmit-only.
 pub fn enable_receive_interrupt() {

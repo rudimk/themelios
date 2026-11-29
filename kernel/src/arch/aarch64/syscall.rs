@@ -587,6 +587,29 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     let a5 = frame.arg5();
     let pc = frame.user_pc();
 
+    // **Linux-personality processes route through the Linux table, before anything else
+    // looks at the number** (Phase 8.9). The x86 dispatcher has had this since 5.1; this
+    // is its aarch64 counterpart, and it is the switch that makes `mod linux` reachable
+    // here at all rather than merely compiled. Until 8.9 the module built for aarch64 and
+    // nothing called into it, which showed up as `sys_clone`, `thread_exit`, `exit_group`
+    // and `thread_trampoline` all reported dead on this architecture and live on the other.
+    //
+    // It must come first, and the reason is not performance: **the two ABIs' numbers
+    // collide.** Linux `write` is 64 on this architecture and the native `SYS_MGMT` is in
+    // the same low range; the *process's personality*, never the number, chooses the table.
+    // Ordering this after `dispatch_native` would silently service some Linux calls as
+    // native ones.
+    //
+    // Safe for the bare-EL0 self-tests, which deliberately drop to EL0 with no process at
+    // all: `process::personality` answers `Native` for a pid with no table entry, so
+    // `user_selftest`, `el0_ipc` and the soak keep reaching `dispatch_native` below.
+    if crate::process::personality(crate::sched::current_process_id())
+        == crate::process::Personality::Linux
+    {
+        crate::linux::syscall::dispatch(frame);
+        return;
+    }
+
     // The native ABI first. Its range and the EL0 test range are disjoint by assertion (see
     // `nr::ABI_MAX`), so this ordering is a statement about which path matters, not a
     // precedence rule — no number can match in both.

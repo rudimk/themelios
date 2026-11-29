@@ -108,17 +108,13 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_socket_list",      func: test_socket_list },
     TestCase { name: "test_udp_echo",         func: test_udp_echo },
     TestCase { name: "test_tcp_client",       func: test_tcp_client },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_elf_exec",         func: test_elf_exec },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_linux_exec",       func: test_linux_exec },
     // Runs on both arches as of 8.4c: `resolve_path` lifted out of the x86-gated
     // `mod linux` into `crate::path`, because a container-escape clamp tested on one
     // architecture and assumed on the other is not tested.
     TestCase { name: "test_path_resolve",     func: test_path_resolve },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_linux_fs",         func: test_linux_fs },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_linux_threads",    func: test_linux_threads },
     TestCase { name: "test_oci_unpack",       func: test_oci_unpack },
     #[cfg(target_arch = "x86_64")]
@@ -198,44 +194,79 @@ static SKIPPED: &[SkippedTest] = &[
     // lands in 8.4/8.5" — which also went stale, since that landed: the process table has
     // been un-gated since 8.5d. Un-gating it is 8.7's job, and as of 8.6 nothing below it
     // is missing.
-    // **Reasons corrected in 8.6.** Both old ones named ring 3 as the blocker and both
-    // were stale: EL0 landed in 8.4, the ring-3 servers run in 8.5, and `test_server_spawn`
-    // plus all six storage tests now execute staged ELF servers at EL0 on this
-    // architecture. Ring 3 is not what is missing.
+    // **Retired in 8.9: `test_elf_exec`, `test_linux_exec`, `test_linux_fs` and
+    // `test_linux_threads` run on both architectures now.** They were the four that waited
+    // on `mod linux` — the ELF loader (which is what `test_elf_exec` exercises, despite
+    // the name) and the Linux syscall personality. 8.8 made that module arch-neutral and
+    // 8.9 added `linux::nr::aarch64` plus the five smoke payloads' aarch64 `_start`
+    // routines, which was the other half: a test cannot run without a payload whose
+    // syscall numbers its kernel dispatches on.
     //
-    // The real blocker for all four is `mod linux`, still `#[cfg]`'d to x86_64 in its
-    // entirety — it holds both the ELF loader (which is what `test_elf_exec` exercises,
-    // despite the name suggesting otherwise) and the Linux syscall personality. 8.8
-    // makes that module arch-neutral and 8.9 builds the aarch64 number table.
-    //
-    // Note the five servers whose `_start` still issues x86_64 Linux personality syscall
-    // numbers: that is the same dependency seen from the userspace side, recorded as 8.5's
-    // one scope change, and 8.9's Deliver list names them.
-    SkippedTest { name: "test_elf_exec", why: "the ELF loader lives in mod linux, x86-gated until 8.8/8.9" },
-    SkippedTest { name: "test_linux_exec", why: "mod linux is x86-gated (8.8 neutral, 8.9 aarch64 table)" },
-    SkippedTest { name: "test_linux_fs", why: "mod linux is x86-gated (8.8 neutral, 8.9 aarch64 table)" },
-    SkippedTest { name: "test_linux_threads", why: "mod linux is x86-gated (8.8 neutral, 8.9 aarch64 table)" },
+    // One thing their un-gating turned up is worth carrying forward, because the same
+    // trick will hide the next one. `linux::elf_trampoline` is private and was called only
+    // from these four paths, so on aarch64 it was dead — never codegen'd, its `iretq`
+    // never handed to the assembler. The arm64 kernel therefore *built* for all of 8.8
+    // with the x86 ring-3 entry still in it. The only visible trace was
+    // `warning: function 'elf_trampoline' is never used` on one architecture and not the
+    // other, which is the rule: here, a function dead on one arch and live on the other is
+    // a port not yet attempted, not one that succeeded.
     // **Reason corrected in 8.6, and this is the group the correction matters most for.**
     // The old reason named two prerequisites, "ring-3 and the storage stack", and aarch64
     // now has both — ring 3 since 8.5, the storage stack as of this sub-phase. A reason
     // that lists only satisfied prerequisites reads as "this is ready to un-gate", and it
     // is not.
     //
-    // `mod container` and `mod mgmt` are both still `#[cfg]`'d to x86_64, and what holds
-    // them there is the Linux personality: a container's whole job is to execute an
-    // unmodified Linux binary, so `mod container` cannot un-gate before `mod linux` does.
-    // That ordering is why 8.10 is last in the phase rather than adjacent to this one.
+    // **Reasons corrected again in 8.9, and this is the rule firing on itself.** The text
+    // above was written in 8.6 to warn that a reason listing only *satisfied*
+    // prerequisites reads as "ready to un-gate" — and then these five reasons said "mod
+    // container is x86-gated **on the Linux personality**" for three sub-phases, until 8.9
+    // delivered that personality and made the second half of the sentence false. Re-read
+    // the survivors whenever one is retired; that includes the comment doing the warning.
+    //
+    // What remains is simpler and is the whole of it: `mod container` and `mod mgmt` are
+    // `#[cfg]`'d to x86_64 in `main.rs` and nothing has un-gated them. The dependency that
+    // *ordered* them last in the phase — a container's whole job is to execute an
+    // unmodified Linux binary, so `mod container` could not un-gate before `mod linux`
+    // did — is satisfied as of 8.9. 8.10 is now unblocked rather than waiting.
+    //
+    // Two things 8.9 leaves for it to notice, both recorded where they bite rather than
+    // only here. `linux::syscall::console_write` has an aarch64 arm that reaches serial
+    // without a container capture buffer, which is what `test_container_logs` asserts on;
+    // un-gating `mod container` deletes that split. And `linux::exec_elf` is dead code on
+    // aarch64 today because `mod container` is its only caller — per
+    // `linux::elf_trampoline`'s docs, a function dead on one arch and live on the other is
+    // a port not yet attempted, so do not read its silence as working.
     //
     // `test_container_registry` is listed here but is the odd one out, and worth knowing
     // about before 8.10: `test_registry_pull` covers the same registry/image path and was
     // retired in 8.5d by changing one constant, because it was x86-gated only for its mock
     // payload's architecture and never executed the payload at all. Check this one for the
     // same shape before assuming it needs the runtime.
-    SkippedTest { name: "test_container_run", why: "mod container is x86-gated on the Linux personality (8.10)" },
-    SkippedTest { name: "test_container_isolation", why: "mod container is x86-gated on the Linux personality (8.10)" },
-    SkippedTest { name: "test_container_confinement", why: "mod container is x86-gated on the Linux personality (8.10)" },
-    SkippedTest { name: "test_container_registry", why: "mod container is x86-gated on the Linux personality (8.10)" },
-    SkippedTest { name: "test_container_logs", why: "mod container is x86-gated on the Linux personality (8.10)" },
+    SkippedTest {
+        name: "test_container_run",
+        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
+              personality it waited on landed in 8.9",
+    },
+    SkippedTest {
+        name: "test_container_isolation",
+        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
+              personality it waited on landed in 8.9",
+    },
+    SkippedTest {
+        name: "test_container_confinement",
+        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
+              personality it waited on landed in 8.9",
+    },
+    SkippedTest {
+        name: "test_container_registry",
+        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
+              personality it waited on landed in 8.9",
+    },
+    SkippedTest {
+        name: "test_container_logs",
+        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
+              personality it waited on landed in 8.9",
+    },
     // Moved out of the networking group in 8.7. 8.6 filed this under `net::socket`, which
     // is wrong: the test drives the ring-3 **api-server**, so it needs `mod container`
     // (it reads `container::registry` for the state it asserts) and `mod mgmt` (the
@@ -3906,7 +3937,6 @@ fn test_socket_list() -> Result<(), &'static str> {
 /// segment mapping (W^X), the SysV initial stack (argc + argv pointers), and a
 /// clean ring-3 entry + `SYS_EXIT` — using the **native** ABI, independent of the
 /// Linux syscall personality (5.1). Deterministic: no external I/O.
-#[cfg(target_arch = "x86_64")]
 fn test_elf_exec() -> Result<(), &'static str> {
     use crate::linux::elf::{self, SliceSource};
     use crate::mm::addr::VirtAddr;
@@ -3982,7 +4012,6 @@ fn test_elf_exec() -> Result<(), &'static str> {
 /// speaks the Linux ABI (`write`=1, `exit_group`=231, etc.), so a native process
 /// would misinterpret those numbers — proving the personality routing works.
 /// Deterministic: no external I/O.
-#[cfg(target_arch = "x86_64")]
 fn test_linux_exec() -> Result<(), &'static str> {
     use crate::linux::elf::{self, SliceSource};
     use crate::mm::addr::VirtAddr;
@@ -4028,7 +4057,21 @@ fn test_linux_exec() -> Result<(), &'static str> {
     match result_code {
         None => Err("linux-smoke did not run (no magic written)"),
         Some(0) => Ok(()),
-        Some(1) => Err("linux-smoke: arch_prctl(SET_FS)/TLS check failed"),
+        // **The TLS check is the one whose mechanism differs per architecture**, so the
+        // message names neither (8.9). x86 sets the thread pointer with
+        // `arch_prctl(ARCH_SET_FS)`, which exists because ring 3 cannot write `FS_BASE`
+        // without `CR4.FSGSBASE`; aarch64 has no `arch_prctl` at all, because `TPIDR_EL0`
+        // is RW at EL0 and userspace just writes it. The property asserted is the same on
+        // both — the thread pointer is established and survives scheduling — and the
+        // aarch64 payload earns the second half explicitly with a `sched_yield` between
+        // the write and the read-back, which the x86 payload does not.
+        //
+        // What it proves is the frame path, not a scheduler save: `arch::aarch64::
+        // exceptions`' stubs carry `TPIDR_EL0` in each task's own exception frame, so an
+        // EL0 write returns on `eret` whatever the scheduler did in between. 8.9 briefly
+        // added a save to the context switch on the opposite assumption and removed it
+        // when deleting it again left this test green. See the payload's module docs.
+        Some(1) => Err("linux-smoke: TLS check failed (code 1)"),
         Some(2) => Err("linux-smoke: brk growth check failed"),
         Some(3) => Err("linux-smoke: anonymous mmap check failed"),
         Some(_) => Err("linux-smoke: unknown failure code"),
@@ -4069,7 +4112,6 @@ fn test_path_resolve() -> Result<(), &'static str> {
 /// ext2 mount, use it as a Linux process's container rootfs, and run `fs-smoke`,
 /// which `openat`/`read`s the file and checks path clamping. Verifies the bytes
 /// the container read match what we staged.
-#[cfg(target_arch = "x86_64")]
 fn test_linux_fs() -> Result<(), &'static str> {
     use alloc::boxed::Box;
     use crate::drivers::block::BlockDevice;
@@ -4191,7 +4233,6 @@ fn test_linux_fs() -> Result<(), &'static str> {
 /// (ring-3 entry with `rax=0` on the child stack), per-task FS base, the
 /// address-keyed `futex` WAIT/WAKE queue, and `CLONE_CHILD_SETTID`/`CLEARTID`.
 /// Deterministic.
-#[cfg(target_arch = "x86_64")]
 fn test_linux_threads() -> Result<(), &'static str> {
     use crate::linux::elf::{self, SliceSource};
     use crate::mm::addr::VirtAddr;
@@ -4233,6 +4274,21 @@ fn test_linux_threads() -> Result<(), &'static str> {
         Some(0) => Ok(()),
         Some(1) => Err("threads-smoke: child thread did not run (clone/trampoline)"),
         Some(2) => Err("threads-smoke: clone/mmap failed"),
+        // **The falsifiability check 8.9 added**, and the reason it exists rather than
+        // leaning on the join: `clone` is the one syscall whose argument *positions* differ
+        // between the architectures (arm64 selects `CONFIG_CLONE_BACKWARDS`, so `tls` and
+        // `child_tid` trade places), and `sys_clone` carries that as a `#[cfg]`. Read in
+        // the wrong order, the kernel writes the child TID through the pointer the caller
+        // meant as its TLS base.
+        //
+        // The join would have caught that only by a race: under the swap the join word is
+        // never written, so the parent's first read finds 0, concludes the child already
+        // exited, and the verdict then depends on scheduling order. Code 3 asserts the
+        // positive fact instead — `CLONE_CHILD_SETTID` wrote the TID that `clone` returned,
+        // at the address passed as `child_tid` — which is deterministic in both directions
+        // because the payload gates the child until the parent has read it.
+        Some(3) => Err("threads-smoke: CLONE_CHILD_SETTID wrote the TID elsewhere \
+                        (clone arg 3/4 order)"),
         Some(_) => Err("threads-smoke: unknown failure code"),
     }
 }

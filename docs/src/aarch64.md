@@ -2,7 +2,7 @@
 
 ThemeliOS targets x86_64 first and aarch64 second. This chapter describes what the ARM64 port *is*, what it deliberately is not, and the handful of architectural differences that shaped it.
 
-> **Status**: Phase 8 in progress. The port has a **ring-0 kernel core**, **EL0 userspace**, a **working storage stack** (8.6) and, as of 8.7, **working networking**: the kernel mounts a SquashFS root under a RAM overlay plus an ext2 data volume, obtains a DHCP lease through a ring-3 smoltcp server, and answers `ls`/`cat`/`stat`/`write` and `ifconfig`/`ping`/`tcpconnect` at the shell. The Linux personality and containers on ARM are still deferred.
+> **Status**: Phase 8 in progress. The port has a **ring-0 kernel core**, **EL0 userspace**, a **working storage stack** (8.6), **working networking** (8.7) and, as of 8.9, the **Linux syscall personality**: the kernel mounts a SquashFS root under a RAM overlay plus an ext2 data volume, obtains a DHCP lease through a ring-3 smoltcp server, answers `ls`/`cat`/`stat`/`write` and `ifconfig`/`ping`/`tcpconnect` at the shell, and loads and runs unmodified aarch64 Linux ELF binaries at EL0 — `openat`/`read`, `brk`, `mmap`, `clone`+`futex` threading and TLS all work. Containers and the management API on ARM are still deferred (8.10).
 
 ## Scope, stated plainly
 
@@ -34,7 +34,7 @@ boot there may well report `timer: FAIL — 0 IRQs` and run cooperatively. The n
 step is booting the same image with `-accel tcg` instead of `-accel hvf`: if the timer works
 under TCG, the problem is interrupt injection rather than this port's GIC or timer setup.
 
-The suite runs **42 of 55** here as of 8.7, with 13 written skips (16 when Phase 8 opened, 29 after 8.5, 35 after 8.6). amd64 runs 55/55.
+The suite runs **46 of 55** here as of 8.9, with 9 written skips (16 when Phase 8 opened, 29 after 8.5, 35 after 8.6, 42 after 8.7). amd64 runs 55/55.
 
 (Phase 7 shipped this chapter saying 16 passed / 38 skipped. The passing count was right for the time; the skip count never was — 16 + 38 is 54, and the suite was 55. Corrected along with the 8.3 figures, and updated again at 8.5d and 8.6. These numbers are prose and go stale silently; the suite asserts its own arithmetic at startup, so trust a run over this paragraph.)
 
@@ -53,6 +53,7 @@ The suite runs **42 of 55** here as of 8.7, with 13 written skips (16 when Phase
 | VirtIO block + network drivers | ✅ | ✅ (8.3 — the drivers themselves; the servers above them are ring-3) |
 | Filesystems | ✅ | ✅ (8.6 — SquashFS root + RAM overlay + ext2 `/data`, ring-3 servers, FS syscalls from EL0) |
 | Sockets, TCP/IP | ✅ | ✅ (8.7 — `net::socket` un-gated, ring-3 smoltcp server, DHCP, socket syscalls from EL0) |
+| Linux syscall personality, ELF loader | ✅ | ✅ (8.9 — `linux::nr::aarch64`, the personality branch in the aarch64 dispatcher, aarch64 `_start` routines for all six smoke payloads) |
 | Containers, management API | ✅ | deferred (8.10) |
 
 ## How the code is organised
@@ -207,16 +208,19 @@ the paragraph is reproduced in the previous sentence rather than quietly replace
 the pattern is the point: prose about what is unfinished is exactly the prose that nothing
 checks.
 
-As of 8.7 the remaining work on this architecture is two sub-phase pairs and one open bug:
+As of 8.9 the remaining work on this architecture is one sub-phase and one open bug:
 
-- **8.8–8.9 — the Linux personality.** `mod linux` is x86-gated in its entirety and holds
-  both the ELF loader and the syscall personality. 8.8 makes it arch-neutral; 8.9 builds
-  the aarch64 number table, which is `asm-generic/unistd.h` and a genuinely second table
-  rather than a tweak. Five of the staged servers' `_start` routines also still issue Linux
-  syscalls by their x86_64 numbers and are rewritten here.
-- **8.10 — containers and the management API.** The parity gate. `mod container` cannot
-  un-gate before `mod linux` does, because a container's whole job is to execute an
-  unmodified Linux binary.
+- **8.10 — containers and the management API.** The parity gate. `mod container` could not
+  un-gate before `mod linux` did, because a container's whole job is to execute an
+  unmodified Linux binary; 8.9 removed that blocker, so what is left is the container
+  runtime, the registry client, the management ABI and its sentinel capability, and the
+  `api-server` at EL0 — plus the six shell commands no earlier sub-phase claims. Container
+  images must be **aarch64** images.
+
+The Linux personality itself landed in 8.8–8.9. 8.8 made `mod linux` arch-neutral; 8.9
+built the aarch64 number table (`asm-generic/unistd.h`, a genuinely second table — not one
+of the 36 shared calls agrees with x86_64), added the personality branch that routes `svc`
+into it, and wrote the five deferred `_start` routines against it.
 
 The open bug is **timer-interrupt delivery under HVF on Apple Silicon** — see the caveat
 near the top. It is not on the parity path (QEMU/TCG and UTM both tick), and it is not
