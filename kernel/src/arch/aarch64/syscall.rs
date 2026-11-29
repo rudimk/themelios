@@ -524,6 +524,31 @@ fn dispatch_native(frame: &mut SyscallFrame, nr: u64, a: [u64; 6]) -> bool {
     true
 }
 
+/// Undo the per-CPU-base swap the syscall entry performed — **nothing to do on aarch64.**
+///
+/// The x86_64 counterpart issues `swapgs`, because that architecture reaches its `PerCpu`
+/// block through a segment base that the syscall entry swaps and the exit stub swaps back;
+/// a path that never reaches the exit stub has to undo it by hand.
+///
+/// aarch64 has no such pairing to undo, and the reason is structural rather than a
+/// coincidence worth re-checking later. `TPIDR_EL1` holds the `PerCpu` pointer and is
+/// rewritten on **every** context switch (Phase 7.3 chose that deliberately, as the
+/// structural form of the Phase 4.5 stale-GS fix), so it is never left in a
+/// "belongs to userspace" state that an exit path would need to restore. `TPIDR_EL0` is
+/// userspace's own and is saved and restored per task.
+///
+/// So this is an empty function, not a stub standing in for unfinished work — which is why
+/// it says so here rather than being left to look like an oversight when 8.9 un-gates
+/// `mod linux` on this architecture.
+///
+/// # Safety
+///
+/// Same contract as the x86_64 counterpart, so callers need no `cfg`. Nothing is done, so
+/// nothing can go wrong.
+#[inline(always)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn unwind_entry_state() {}
+
 /// Dispatch one syscall from an EL0 exception frame.
 ///
 /// Reads the number and arguments, and writes the result back, **through the positional

@@ -153,7 +153,7 @@ When starting or completing a phase, update all three locations (this table, the
 | **5** | OCI containers, Linux syscall compat, exec, registries | Complete (core; real-image busybox, live registry transport, ring-3 oci-server deferred) |
 | **6** | Docker-compatible management API | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port (boot, memory, scheduler, shell) | Complete (ring-0 core; EL0/storage/net/containers deferred) |
-| **8** | aarch64 parity (EL0, storage, net, containers) | In progress (8.spike, 8.1–8.7 done) |
+| **8** | aarch64 parity (EL0, storage, net, containers) | In progress (8.spike, 8.1–8.8 done) |
 | **9** | Testing and benchmarks | Not started |
 | **10** | Kubernetes worker node (full parity) | Not started |
 | **11** | GPU support across clouds | Not started |
@@ -177,10 +177,58 @@ kernel and `libthemelios`, the IPC dispatcher, and `libthemelios`' 25 wrappers c
 three positional primitives per arch), ✅ 8.5c (**the userspace servers build for
 aarch64**: all seven flat servers plus `elf-smoke`, staged and hashed as
 `servers-arm64.sha256`), ✅ 8.5d (**the servers actually run**) — which completes 8.5 —
-✅ **8.6 (storage)** and ✅ **8.7 (networking)**. Next is **8.8** (the arch-neutral Linux
-dispatcher, amd64-only, retires zero skips) then **8.9** (the aarch64 Linux table); GICv3
-was *not* done before 8.6 or 8.7 and should not be next either, for the reason in the
-GICv3 note further down.
+✅ **8.6 (storage)**, ✅ **8.7 (networking)** and ✅ **8.8 (arch-neutral Linux dispatcher,
+amd64-only, 0 skips by design)**. Next is **8.9** (the aarch64 Linux table, retires 4) then
+**8.10** (containers + management API, retires 7 — the parity gate); GICv3 was *not* done
+before 8.6, 8.7 or 8.8 and should not be next either, for the reason in the GICv3 note
+further down.
+
+**8.8 — the Linux personality stops naming an architecture: COMPLETE.** Retires nothing by
+design; amd64 stays **55/55, 0 skipped** and aarch64 is unchanged at **42/55** (`mod linux`
+is still x86-gated until 8.9). `linux/` now contains zero `r`-prefixed register names, zero
+bare numeric syscall arms, zero local syscall constants and zero
+`crate::arch::{x86_64,aarch64}::` references.
+
+**The plan's largest item for 8.8 was already done.** It asked for "the 76
+`frame.r{ax,di,si,dx,10,8}` references across `linux/` renamed to `arg0..arg5`" — 8.4c's
+`arch::syscall` facade did that three sub-phases early, as a side effect rather than a
+listed deliverable. Worth knowing before trusting a plan's scope estimate: what remained
+was a third of what was written down, plus one thing that was not.
+
+  * **The syscall numbers are one named per-arch table** (`linux::nr` + `nr/x86_64.rs`, 38
+    constants). They had been 27 named constants in `linux/syscall.rs` *and* **twelve bare
+    literals** as match arms in `linux/fs.rs`, identified only by trailing comments. The
+    literals were the hazardous half: `fs.rs`'s dispatcher ends in `_ => return None`
+    meaning "not a filesystem syscall, try the next one", so a wrong number there does not
+    fail — the call silently stops being a filesystem call. The table was therefore
+    **generated from the old definitions, not retyped**, then cross-checked against an
+    independently written copy of `syscall_64.tbl` (38/38, both directions). Diffing my own
+    extraction against itself would only have proven I copied consistently.
+  * **Mutation-tested**, because 55/55 alone says nothing about an extraction: setting
+    `SYS_WRITE` to 999 fails with `test_container_logs: container stdout was not captured`
+    — exactly the silent-misroute shape described above.
+  * **`EM_X86_64` parameterized** to `EXPECTED_MACHINE`; it was the loader's one genuinely
+    arch-specific value, since `ELFCLASS64`/`ELFDATA2LSB`/`ET_EXEC` hold on both. The
+    `ElfError::NotX86_64` variant is now `WrongMachine`, the old name being false on one of
+    the two architectures it compiles for.
+  * **The thing the plan missed, and it would have cost 8.9 its own invariant.**
+    `linux/thread.rs` called `arch::x86_64::cpu::swapgs` directly from two no-return paths
+    (`thread_exit`, `exit_group`), undoing the syscall entry's GS swap by hand because the
+    exit stub never runs — the same family as the Phase 4.5 stale-GS bug. Now
+    `arch::syscall::unwind_entry_state()`, whose **aarch64 implementation is deliberately
+    empty with the reason stated**: `TPIDR_EL1` is rewritten on every context switch (7.3
+    chose that as the structural form of the 4.5 fix), so nothing is ever left for an exit
+    path to restore. Left alone, 8.9 would have had to modify amd64 inside an
+    aarch64-only sub-phase, which is what invariant 8 exists to prevent.
+
+**Two notes recorded in `nr.rs` for 8.9**, both found while doing this. First, add a check
+that the two tables *differ* — nothing would catch `nr/aarch64.rs` being a copy of the x86
+file, silently, for the `_ => return None` reason; an assertion on values known to diverge
+(`openat` is 257 vs 56; `open`/`fstat`/`lseek` are absent from the generic table) is a real
+check rather than a restatement, and cannot be written until the second file exists. Second,
+**`SYS_ARCH_PRCTL` has no aarch64 counterpart** (it is the x86 TLS mechanism; aarch64 keeps
+TLS in `TPIDR_EL0`), so the aarch64 table will not define it and `syscall.rs`'s arm for it
+will not compile — that arm needs a `cfg` or an explicit sentinel.
 
 **8.7 — networking on aarch64: COMPLETE.** **35 → 42 of 55** (13 skips left, 2 of them
 unretirable by porting); amd64 stays **55/55, 0 skipped**. Seven retired:

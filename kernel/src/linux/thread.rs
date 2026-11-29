@@ -194,10 +194,12 @@ pub fn thread_exit(code: u64) -> ! {
         futex_wake(pid, clear, 1);
     }
     crate::println!("[linux] thread exit: task {} code {}", sched::current_task_id(), code);
-    // Undo the syscall-entry swapgs by hand — the exit stub never runs.
-    // SAFETY: matches the syscall entry's swapgs; single-core.
+    // Undo the syscall entry's per-CPU-base swap by hand — the exit stub never runs.
+    // Arch-neutral since 8.8; a no-op on aarch64, which has nothing to undo.
+    // SAFETY: one call, on a path that entered through the syscall stub and does not
+    // return through its exit.
     unsafe {
-        crate::arch::x86_64::cpu::swapgs();
+        crate::arch::syscall::unwind_entry_state();
     }
     sched::exit_current_task();
 }
@@ -215,9 +217,11 @@ pub fn exit_group(code: u64) -> ! {
     // Record the process exit status so a waiter (e.g. `run`) can report it.
     process::set_exit_code(pid, code);
     crate::println!("[linux] exit_group: task {} code {}", me, code);
-    // SAFETY: matches the syscall entry's swapgs; single-core.
+    // As `thread_exit` above: undo the entry swap, since this path does not return
+    // through the exit stub. Arch-neutral since 8.8.
+    // SAFETY: one call, on a no-return syscall path.
     unsafe {
-        crate::arch::x86_64::cpu::swapgs();
+        crate::arch::syscall::unwind_entry_state();
     }
     sched::exit_current_task();
 }

@@ -36,8 +36,24 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 /// `e_type` for an executable (fixed-address) object.
 const ET_EXEC: u16 = 2;
-/// `e_machine` for x86-64.
-const EM_X86_64: u16 = 0x3e;
+/// The `e_machine` this kernel will load, for the architecture it was built for.
+///
+/// Parameterized in 8.8. It was `EM_X86_64` outright, which is the one genuinely
+/// arch-specific value in the loader — everything else it checks (`ELFCLASS64`,
+/// `ELFDATA2LSB`, `ET_EXEC`) is identical on both targets, since both are 64-bit
+/// little-endian.
+///
+/// The aarch64 arm cannot be reached until 8.9 un-gates `mod linux`, so it is unreachable
+/// code today. Written anyway, and the distinction from the inert scaffolding this kernel
+/// has been bitten by is worth stating: those were *unverifiable* placeholders, whereas
+/// `EM_AARCH64 = 0xB7` is fixed by the ELF ABI and checkable against it in one line.
+/// Leaving the check hard-coded to x86 would instead be a trip-hazard for 8.9 — the loader
+/// would reject every aarch64 binary it was handed, which is a confusing failure rather
+/// than an obvious one.
+#[cfg(target_arch = "x86_64")]
+const EXPECTED_MACHINE: u16 = 0x3e; // EM_X86_64
+#[cfg(target_arch = "aarch64")]
+const EXPECTED_MACHINE: u16 = 0xb7; // EM_AARCH64
 /// Program-header `p_type` for a loadable segment.
 const PT_LOAD: u32 = 1;
 /// `p_flags` bit: segment is executable.
@@ -79,8 +95,11 @@ pub enum ElfError {
     NotElf64,
     /// Not `ET_EXEC` (static-PIE and relocatable objects are out of scope).
     NotExec,
-    /// Not an x86-64 object.
-    NotX86_64,
+        /// `e_machine` is not the architecture this kernel was built for.
+    ///
+    /// Named `NotX86_64` until 8.8, which parameterized the check — the name then said
+    /// something false on one of the two architectures it is compiled for.
+    WrongMachine,
     /// `e_phentsize` is not the expected 56 bytes, or `e_phnum` is unreasonable.
     BadProgramHeaders,
     /// No `PT_LOAD` segment — nothing to run.
@@ -170,8 +189,8 @@ pub fn load_into(pid: ProcessId, src: &dyn ByteSource) -> Result<LoadedImage, El
     }
     let e_type = rd_u16(&eh, 16);
     let e_machine = rd_u16(&eh, 18);
-    if e_machine != EM_X86_64 {
-        return Err(ElfError::NotX86_64);
+    if e_machine != EXPECTED_MACHINE {
+        return Err(ElfError::WrongMachine);
     }
     if e_type != ET_EXEC {
         return Err(ElfError::NotExec);

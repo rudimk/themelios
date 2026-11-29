@@ -17,6 +17,12 @@
 //! speaks the **native** ThemeliOS ABI, so loader correctness is validated
 //! independently of Linux-ABI correctness.
 
+/// The Linux syscall number table for the active architecture (Phase 8.8).
+///
+/// Extracted from `syscall.rs`'s named constants and `fs.rs`'s bare match literals so
+/// that 8.9 can add aarch64's very different table beside it. See its module docs.
+pub mod nr;
+
 pub mod elf;
 pub mod fs;
 pub mod syscall;
