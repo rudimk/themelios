@@ -156,16 +156,22 @@ pub struct Task {
     #[cfg(target_arch = "x86_64")]
     pub fs_base: u64,
 
-    /// Ring-3 entry for a task created by Linux `clone` (Phase 5.3): the child
-    /// resumes at the parent's post-`syscall` RIP on its own stack. `(rip, rsp)`;
-    /// `None` for tasks that enter ring 3 by other means (ELF exec, servers).
-    #[cfg(target_arch = "x86_64")]
+    /// Ring-3 entry for a task created by Linux `clone` (Phase 5.3): the child resumes at
+    /// the user PC the parent returns to, on its own stack. `(pc, sp)`; `None` for tasks
+    /// that enter ring 3 by other means (ELF exec, servers).
+    ///
+    /// **Arch-neutral since 8.9.** It was x86-gated because `mod linux` was, and the pair
+    /// it holds is not architecture-specific — a user PC and a user SP. What differs is how
+    /// a task *uses* it to reach ring 3: `linux::thread::thread_trampoline` builds an
+    /// `iretq` frame on x86 and calls `enter_el0_with_args` on aarch64. The field is the
+    /// same either way.
     pub clone_entry: Option<(u64, u64)>,
 
     /// The Linux `CLONE_CHILD_CLEARTID` / `set_tid_address` futex word (Phase
     /// 5.3): on thread exit the kernel writes 0 here and futex-wakes it, which is
     /// how `pthread_join` observes a thread has finished. 0 if unset.
-    #[cfg(target_arch = "x86_64")]
+    ///
+    /// Arch-neutral since 8.9 — a user address and nothing more.
     pub clear_child_tid: u64,
 
     /// Root physical address of this task's `TTBR0_EL1` tree, or 0 for a task with no

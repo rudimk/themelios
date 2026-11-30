@@ -95,24 +95,39 @@ pub fn sys_clone(frame: &SyscallFrame) -> u64 {
     let flags = frame.arg0();
     let child_stack = frame.arg1();
     let ptid = frame.arg2();
-    // **Positions 3 and 4 are x86_64's, and `clone` is the one syscall where the
-    // *position* — not merely the register — is architecture-dependent.** Linux gates this
-    // on `CONFIG_CLONE_BACKWARDS`, which arm64 selects and x86_64 does not:
+    // **`clone` is the one syscall where the argument *position* — not merely the register
+    // — is architecture-dependent.** Linux gates this on `CONFIG_CLONE_BACKWARDS`, which
+    // arm64 selects and x86_64 does not:
     //
     //   x86_64          clone(flags, newsp, parent_tid, child_tid, tls)
     //   arm64           clone(flags, newsp, parent_tid, tls, child_tid)   <- 3/4 swapped
     //
-    // So this is correct today and becomes silently wrong the moment `mod linux` is
-    // un-gated for aarch64 in 8.5: the ctid pointer would be installed as the thread's TLS
-    // base and the tid written into the TLS block. It compiles, it runs, and it corrupts.
+    // The positional facade cannot help here: it abstracts the register-to-position
+    // mapping, and this is a difference in the positions themselves. See
+    // `crate::arch::syscall`. 8.5b left the note; 8.9 acts on it, which is the sub-phase
+    // that un-gated `mod linux` for aarch64 and so the first one where either branch can
+    // execute.
     //
-    // Deliberately not "fixed" with a `#[cfg]` here, because the whole module is x86-gated
-    // and a speculative branch nothing can execute is how wrong assumptions get frozen in.
-    // Recorded instead, at the site, so whoever un-gates the module meets it. The
-    // positional facade cannot help: it abstracts the register-to-position mapping, and
-    // this is a difference in the positions themselves. See `crate::arch::syscall`.
-    let ctid = frame.arg3();
-    let tls = frame.arg4();
+    // Getting it wrong is not a garbage TLS pointer. musl and glibc both set
+    // `CLONE_CHILD_SETTID`, so the kernel *writes* the child TID through whatever it
+    // believes `child_tid` to be: swapped, that is a kernel store into the address the
+    // caller meant as its TLS base, and the thread's TLS base becomes the joiner's word.
+    // It compiles, it runs, and it corrupts.
+    //
+    // `test_linux_threads` asserts the TID landed at the address passed as `child_tid`,
+    // so the swap fails the suite rather than corrupting quietly — which is what the plan
+    // asked for ("a test that only checks 'a thread ran' will not").
+    //
+    // Mutation-tested by swapping the x86_64 bindings above: the amd64 suite reports
+    // `[FAIL] test_linux_threads: threads-smoke: CLONE_CHILD_SETTID wrote the TID
+    // elsewhere (clone arg 3/4 order)`. It *also* fails `test_container_registry`, which
+    // never calls `clone` — so "it compiles, it runs, and it corrupts" above is measured
+    // rather than asserted: the stray kernel store does not stay inside the test that
+    // provoked it.
+    #[cfg(target_arch = "x86_64")]
+    let (ctid, tls) = (frame.arg3(), frame.arg4());
+    #[cfg(target_arch = "aarch64")]
+    let (tls, ctid) = (frame.arg3(), frame.arg4());
 
     // 5.3 only supports thread clones (shared address space). fork/vfork later.
     if flags & CLONE_THREAD == 0 || flags & CLONE_VM == 0 || child_stack == 0 {
@@ -125,7 +140,7 @@ pub fn sys_clone(frame: &SyscallFrame) -> u64 {
     let tid = sched::spawn_in_process("thread", thread_trampoline, pid);
     sched::set_task_clone_entry(tid, frame.user_pc(), child_stack);
     if flags & CLONE_SETTLS != 0 {
-        sched::set_task_fs_base(tid, tls);
+        sched::set_task_user_tls(tid, tls);
     }
     if flags & CLONE_CHILD_CLEARTID != 0 {
         sched::set_task_clear_child_tid(tid, ctid);
@@ -158,13 +173,41 @@ pub fn sys_futex(frame: &SyscallFrame) -> u64 {
 
     match op {
         FUTEX_WAIT => {
-            // Re-check the word equals `val` before parking. On single-core this
-            // check + enqueue + block is non-preemptible, so no wakeup is lost.
+            // **Interrupts are masked across re-check → enqueue → block, and that is the
+            // whole correctness argument** (fixed in 8.9).
+            //
+            // The comment here used to read "on single-core this check + enqueue + block
+            // is non-preemptible, so no wakeup is lost", which was false: the dispatcher's
+            // `SYS_FUTEX` arm calls `irq::enable()` before entering this function, exactly
+            // so the park below can be preempted. So a timer tick anywhere in this window
+            // could switch to the waker, and the waker loses the wakeup two different ways
+            // — before the `push`, its queue scan finds nobody; after the `push` but before
+            // `block_current_task`, `wake_task` sees a task that is not `Blocked` yet and
+            // does nothing. Either way this task parks forever on a word that already
+            // holds its wake value.
+            //
+            // Not a theoretical window. It is why `test_linux_threads` hung the amd64
+            // suite the moment 8.9 made the blocking path reachable: the smoke's old
+            // timing meant the child always exited before the parent's first read, so the
+            // parent took the "already cleared" branch and **this code had never run**.
+            // The test named `futex`-join in its own docs and did not exercise it. The
+            // gate 8.9 added to `threads-smoke` forces the parent to park first, which
+            // turned a dormant race into a deterministic hang — and then into a fix.
+            //
+            // `block_current_task` masks interrupts itself and re-enables them when the
+            // task is woken, so the only explicit re-enable needed is on the `EAGAIN`
+            // return, which does not block.
+            crate::arch::irq::disable();
+            // Re-check the word equals `val` before parking, under that mask.
             let cur = match copy_from_user(uaddr, 4) {
                 Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                None => return err(EFAULT),
+                None => {
+                    crate::arch::irq::enable();
+                    return err(EFAULT);
+                }
             };
             if cur != val {
+                crate::arch::irq::enable();
                 return err(EAGAIN);
             }
             let task = sched::current_task_id();
@@ -233,9 +276,23 @@ pub fn exit_group(code: u64) -> ! {
 pub fn thread_trampoline() {
     let (user_rip, user_rsp) =
         sched::current_clone_entry().expect("thread_trampoline: task has no clone entry");
+    // aarch64: the same transition through `eret`. `enter_el0_with_args` puts the first
+    // argument in `x0`, which is the child's `clone` return value — 0 — exactly as `rax`
+    // carries it on x86. The task's `TTBR0_EL1` root was copied from its process by
+    // `spawn_in_process` (8.5d) and installed by `schedule()`, and its `TPIDR_EL0` was
+    // seeded above if the caller passed `CLONE_SETTLS`.
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the thread shares its process's address space (code and stack mapped USER),
+    // and that address space is installed because `schedule()` resolved it from this
+    // task's `ttbr0_root` before the trampoline ran. Never returns.
+    unsafe {
+        crate::arch::aarch64::syscall::enter_el0_with_args(user_rip, user_rsp, [0, 0, 0, 0]);
+    }
+
     // SAFETY: the thread shares its process's address space (code/stack mapped
     // USER); selectors match the ring-3 GDT (DPL=3). `rax=0` is the child's clone
     // return value; `iretq` performs the ring 0→3 transition.
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
             // rax is forced to 0 via the explicit input operand below — that is

@@ -177,15 +177,170 @@ kernel and `libthemelios`, the IPC dispatcher, and `libthemelios`' 25 wrappers c
 three positional primitives per arch), ✅ 8.5c (**the userspace servers build for
 aarch64**: all seven flat servers plus `elf-smoke`, staged and hashed as
 `servers-arm64.sha256`), ✅ 8.5d (**the servers actually run**) — which completes 8.5 —
-✅ **8.6 (storage)**, ✅ **8.7 (networking)** and ✅ **8.8 (arch-neutral Linux dispatcher,
-amd64-only, 0 skips by design)**. Next is **8.9** (the aarch64 Linux table, retires 4) then
-**8.10** (containers + management API, retires 7 — the parity gate); GICv3 was *not* done
-before 8.6, 8.7 or 8.8 and should not be next either, for the reason in the GICv3 note
-further down.
+✅ **8.6 (storage)**, ✅ **8.7 (networking)**, ✅ **8.8 (arch-neutral Linux dispatcher,
+amd64-only, 0 skips by design)** and ✅ **8.9 (the aarch64 Linux table, retires 4)**. Next
+and last is **8.10** (containers + management API, retires 7 — the parity gate); GICv3 was
+*not* done before 8.6, 8.7, 8.8 or 8.9 and should not be next either, for the reason in the
+GICv3 note further down.
+
+**8.9 — the aarch64 Linux table: COMPLETE.** The ratchet moves **42 → 46 of 55** (9 skips
+left, 2 of them unretirable by porting); amd64 stays **55/55, 0 skipped**. Four skips
+retired: `test_elf_exec`, `test_linux_exec`, `test_linux_fs`, `test_linux_threads`. All six
+smoke ELFs now **build** on both architectures — `SERVER_ELFS_ARM64` went from one entry to
+six, and the unit test that guarded against adding them early is inverted to guard against
+the two lists diverging again.
+
+**Four of the six are also *executed* on aarch64; two are not yet.** `isolation-smoke` and
+`confine-smoke` are driven by `test_container_isolation` and `test_container_confinement`,
+still skipped here for 8.10, so those two payloads are staged, embedded and hash-pinned
+without having run once. That is exactly the position `elf-smoke` occupied from 8.5c to
+8.8, and justified the same way — they cannot bit-rot silently, and their `e_machine`
+assertions go live on both arches — but **"it builds" is not "it works"**, and 8.10 is where
+they are first proven. Stated here because the alternative is 8.10 discovering it.
+
+**The table was the smaller half of the work, and it was generated rather than typed.**
+`include/uapi/asm-generic/unistd.h` was fetched from upstream and every name in
+`nr/x86_64.rs` resolved out of it mechanically, including the `__NR3264_*` indirection that
+`mmap`, `fstat` and `lseek` reach their values through: **36 of 38 resolved**, the two
+absentees being `open` and `arch_prctl`. All 14 values the plan's grounding had checked by
+hand agreed with the header, and they are now build-time assertions rather than a record
+that a check once happened. `nr.rs` also carries the tables-differ assertion 8.8 asked for
+— a copied file would be wrong in all 36 places and silent in each, since `fs.rs`'s
+dispatcher ends in `_ => return None`.
+
+**The `*at` enumeration the plan wanted is done and the answer is one.** Enumerating
+`linux/fs.rs`'s path-taking entry points instead of discovering them one `ENOSYS` at a
+time: `open`, `openat`, `newfstatat`, `readlinkat`, `chdir`, `getcwd`. Every one but `open`
+exists in the generic table, and the rest the plan listed (`unlink`, `mkdir`, `readlink`,
+`chmod`, `access`, `rename`, `link`, `select`, `poll`, `pipe`, `dup2`, `getdents`,
+`epoll_*`) are **not implemented on either architecture**, so there was nothing to migrate.
+`SYS_OPEN` and `SYS_ARCH_PRCTL` are `#[cfg]`'d rather than given sentinels: a sentinel that
+cannot collide with a real number still leaves the arm *reachable*.
+
+**Three latent bugs surfaced, every one of them because a test reached code that had never
+run.** This is the sub-phase's actual lesson, and it is sharper than "un-gate and fix":
+
+  * **`mod linux` compiled for aarch64 through all of 8.8 with the x86 ring-3 entry still
+    in it.** `linux::elf_trampoline` is private and was reached only from the four skipped
+    tests, so on aarch64 it was dead — never codegen'd, its `iretq` never handed to the
+    assembler. Green build, wrong function. The only trace was `warning: function
+    'elf_trampoline' is never used`, on one architecture and not the other. Worth
+    generalising for 8.10, which un-gates two more modules: **on this port, a function dead
+    on one arch and live on the other is a port not yet attempted, not one that
+    succeeded.**
+  * **Nothing routed aarch64's `svc` into the Linux dispatcher.** `arch::aarch64::syscall::
+    dispatch` had no personality branch, so the module was compiled and unreachable. It has
+    to come *before* `dispatch_native`, because the two ABIs' numbers collide and the
+    process's personality — never the number — picks the table. The bare-EL0 self-tests are
+    unaffected: they drop to EL0 with no process, and `process::personality` answers
+    `Native` for a pid with no table entry.
+  * **The Linux dispatcher's interrupt discipline was x86's**, and 7.2's SVC-exit assertion
+    caught it on the first run — loudly, naming the invariant, which is that assertion
+    earning its keep after three phases of asserting something nothing had tried to
+    violate. `SYS_FUTEX` and `SYS_SCHED_YIELD` unmasked interrupts with a bare
+    `irq::enable()` and never re-masked, because x86's `sysretq` restores `IF` from the
+    saved `RFLAGS` and so does not care. On aarch64 the SVC vector arrives with `DAIF.I`
+    set and `exceptions.rs` asserts it is still set at `eret`, since `ELR_EL1`/`SPSR_EL1`
+    are single registers and the write-back before `eret` is only atomic while interrupts
+    are masked. So `test_elf_exec` passed and then `linux-smoke`'s `sched_yield` panicked
+    the kernel in the exit tail. Fixed with the same `blocking()` helper
+    `dispatch_native` has had since 8.5b, for the same reason — **and the Linux
+    filesystem arm needed it too**, which the panic did not show: those calls block on the
+    ring-3 FS server, and the native dispatcher's equivalent arm was already wrapped. A
+    task that blocks with `DAIF.I` set is never woken to be scheduled again.
+
+**A fourth claimed bug was not one, and the correction is the most useful thing here.** I
+read the context switch as restoring `TPIDR_EL0` without saving it and called that a real
+ABI divergence: the register is RW at EL0, aarch64 has no `arch_prctl` because userspace
+sets its own thread pointer with one `msr`, so an EL0 write should have been lost at the
+first preemption and replaced by `Task::tpidr_el0` (0 for any task that never passed
+`CLONE_SETTLS`). The reasoning was clean, the analogy to Linux's `tls_thread_switch` was
+real, and the apparent tell was the adjacent FPSIMD block claiming TPIDR used "the same
+ordering … for the same reason" when FPSIMD saved *and* restored.
+
+**It is still false.** `arch::aarch64::exceptions`' entry stub does `mrs x3, TPIDR_EL0` and
+its exit stub `msr TPIDR_EL0, x3`, so the register is carried across every exception in the
+**interrupted task's own frame** and comes back on `eret` whatever the scheduler did in
+between. `ExceptionFrame::tpidr_el0`'s own docs say precisely this — "this field and that
+restore cover *different* transitions and both are needed" — and I edited the file next door
+without reading them.
+
+The save was written, documented with a confident rationale, and **mutation-tested: deleting
+it again left the suite at 46/55 with `test_linux_exec` passing.** It is removed. What
+survives is the payload's `sched_yield` between the TLS write and the read-back, which does
+exercise the frame path and the scheduler's restore interacting across a real reschedule —
+more than the x86 payload does — and which is now documented as that rather than as pinning
+a save. Two things to carry into 8.10: a mutation test that *fails to fail* is a result, not
+a flat tyre; and the FPSIMD/TPIDR asymmetry that looked like a bug is a correct design, so
+the next reader should not re-discover it as one.
+
+**The fourth real one is worth reading twice: `test_linux_threads` never exercised the futex
+join it is named for.** `threads-smoke`'s old timing meant the child always exited before
+the parent's first read of the join word, so the parent took the already-cleared branch and
+`sys_futex`'s **blocking path had never run** — on either architecture, since 5.3. Its
+comment asserted "on single-core this check + enqueue + block is non-preemptible, so no
+wakeup is lost", which is false: the dispatcher's `SYS_FUTEX` arm calls `irq::enable()`
+before it, exactly so the park can be preempted. A tick in that window loses the wakeup two
+ways — before the `push`, the waker's scan finds nobody; after the `push` but before
+`block_current_task`, `wake_task` sees a task that is not `Blocked` yet and does nothing.
+Fixed by masking interrupts across re-check → enqueue → block. **It was found by making the
+test stricter, not by reading the code**: the new gate forces the parent to park first,
+which turned a dormant race into a deterministic hang of the amd64 suite.
+
+**The `clone` falsifiability requirement is met, and meeting it needed something the plan
+did not anticipate.** `threads-smoke` now asserts that `CLONE_CHILD_SETTID` wrote the TID
+`clone` returned, at the address passed as `child_tid` — fail code 3, the check the
+`CLONE_BACKWARDS` argument swap fails. But on a *correct* kernel that assertion is racy
+unless the child is stopped from exiting first, since `CLONE_CHILD_CLEARTID` zeroes the same
+word. Hence the **start gate**: the child waits (bounded, by `sched_yield`, so a parent that
+has already failed cannot hang the suite) until the parent opens it, and the parent opens it
+only after reading the TID. Added on **both** architectures, because `sys_clone` carries the
+position difference as a `#[cfg]` and an assertion on one side leaves the other side's
+branch unchecked — which is also why one amd64 artifact's hash changed.
+
+**Mutation-tested, and the mutation did more than fail its own test.** Swapping the x86
+bindings gives `[FAIL] test_linux_threads: threads-smoke: CLONE_CHILD_SETTID wrote the TID
+elsewhere (clone arg 3/4 order)` — the predicted failure, written down before the run. It
+*also* fails `test_container_registry` with "name lookup resolved to the wrong container",
+a test that never calls `clone`. That is the "it compiles, it runs, and it corrupts" claim
+made concrete rather than asserted: a kernel store through a pointer userspace meant as
+its TLS base does not stay inside the test that provoked it.
+
+Note what the plan got right and in what way it was sharper than written: the join alone
+would not have caught the swap, and the reason is not that it is weak. Under the swap the
+join word is never written, the parent's first read finds 0, it concludes the child already
+exited, and the verdict then depends on scheduling order. The failure mode is not "the test
+passes" but "the test's answer is a coin flip".
+
+**The payloads' aarch64 numbers come from the kernel's own table** as `global_asm!` `const`
+operands (`nr::SYS_*`), so a payload cannot disagree with the kernel that dispatches it —
+the 8.5b lesson, which `elf-smoke` already followed. The x86 blocks keep their literals and
+were otherwise left alone: this is an aarch64 sub-phase, and those literals are not
+unchecked anyway, since the amd64 suite runs the same payloads and a wrong number there
+fails a test. Every aarch64 block was disassembled and its syscall numbers read back against
+the table rather than trusted to have assembled as intended.
+
+**Nothing new in CI.** 8.9 adds no `xtask` command, so the workflow is unchanged — which is
+the first sub-phase since 8.5 where that is true, and worth stating because the 8.6 note
+below records what happens when a CI step lands ahead of the code it invokes.
+
+**But it did break `arm64-shell-smoke`, latently, in the order CI does not use.**
+`test_linux_fs` stages `/hello.txt` with `THEMELIOS_FS_OK\n` on the ext2 volume, which is
+the very file the smoke's `cat /data/hello.txt` step asserts holds `Hello from ext2!`. The
+smoke deliberately did **not** regenerate the image, on a stated and then-correct argument:
+nothing in `SHELL_DRIVE` mutates it, so the run is idempotent against a persistent disk and
+rebuilding 16 MiB each time buys nothing. What that missed is that **idempotency is not a
+property of one command** — `ensure_images` reuses whatever is on disk, so the smoke
+inherits the writes of whatever ran last. Suite-then-smoke fails; smoke-then-suite passes;
+CI uses the passing order, which is the worst case, because the breakage is real and would
+surface on a warm runner whose cached `target/` carries the previous run's image. Same shape
+as `LIMINE_BRANCH` reading as a pin while being a comment. The smoke now deletes the image
+first, as the test path has since Phase 3. Found by running all four smokes after the suite
+rather than before it, which is not the order CI uses and is the only reason it was caught.
 
 **8.8 — the Linux personality stops naming an architecture: COMPLETE.** Retires nothing by
-design; amd64 stays **55/55, 0 skipped** and aarch64 is unchanged at **42/55** (`mod linux`
-is still x86-gated until 8.9). `linux/` now contains zero `r`-prefixed register names, zero
+design; amd64 stayed **55/55, 0 skipped** and aarch64 was unchanged at **42/55** (`mod
+linux` was still x86-gated at the time; 8.9 un-gated it). `linux/` now contains zero `r`-prefixed register names, zero
 bare numeric syscall arms, zero local syscall constants and zero
 `crate::arch::{x86_64,aarch64}::` references.
 
@@ -221,14 +376,24 @@ was a third of what was written down, plus one thing that was not.
     path to restore. Left alone, 8.9 would have had to modify amd64 inside an
     aarch64-only sub-phase, which is what invariant 8 exists to prevent.
 
-**Two notes recorded in `nr.rs` for 8.9**, both found while doing this. First, add a check
-that the two tables *differ* — nothing would catch `nr/aarch64.rs` being a copy of the x86
-file, silently, for the `_ => return None` reason; an assertion on values known to diverge
-(`openat` is 257 vs 56; `open`/`fstat`/`lseek` are absent from the generic table) is a real
-check rather than a restatement, and cannot be written until the second file exists. Second,
-**`SYS_ARCH_PRCTL` has no aarch64 counterpart** (it is the x86 TLS mechanism; aarch64 keeps
-TLS in `TPIDR_EL0`), so the aarch64 table will not define it and `syscall.rs`'s arm for it
-will not compile — that arm needs a `cfg` or an explicit sentinel.
+**Two notes were recorded in `nr.rs` for 8.9, and 8.9 acted on both — one of them was also
+wrong, which is the part to carry forward.** First, add a check that the two tables
+*differ*: nothing would catch `nr/aarch64.rs` being a copy of the x86 file, silently, for
+the `_ => return None` reason. Done — `nr.rs` asserts it at build time on six anchors, and
+the anchors suffice because **none** of the 36 shared calls agrees between the tables, so a
+copied file fails on the first one. Second, **`SYS_ARCH_PRCTL` has no aarch64 counterpart**
+(it is the x86 TLS mechanism; aarch64 keeps TLS in `TPIDR_EL0`), so that arm needed a `cfg`
+or a sentinel. Done, as a `cfg`: a sentinel leaves the arm reachable.
+
+**The error:** 8.9's note claimed `open`, `fstat` *and* `lseek` were all "absent from the
+generic table". Only `open` is. It conflated this file's own accurate statement that the
+generic table has no bare `stat` (only `fstat`=80 and `fstatat`=79) with "no `fstat`", and
+acting on it would have dropped two *implemented* calls from the aarch64 table — silently,
+for the `_ => return None` reason the same sentence was warning about. Caught by the fetched
+header, and corrected in `nr.rs` as three pinned assertions (`SYS_FSTAT == 80`,
+`SYS_LSEEK == 62`, `SYS_NEWFSTATAT == 79`) rather than as prose, so the claim is checked
+rather than restated. A note written for a future sub-phase is an unverified assertion like
+any other; the fix is to arrive with the primary source, not to trust the note.
 
 **8.7 — networking on aarch64: COMPLETE.** **35 → 42 of 55** (13 skips left, 2 of them
 unretirable by porting); amd64 stays **55/55, 0 skipped**. Seven retired:
@@ -427,11 +592,11 @@ process table to list.
 
 The a–d split is this session's decomposition of the plan's single 8.5 entry, not something
 the plan names. **One scope change is recorded in the plan**: 8.5 was to rewrite all six
-`global_asm!` `_start` routines, and only `elf-smoke`'s was. The other five issue Linux
+`global_asm!` `_start` routines, and only `elf-smoke`'s was. The other five issued Linux
 personality syscalls by their x86_64 numbers, and `mod linux` — which holds both the
-personality *and* the ELF loader — is x86-gated until **8.9**, whose Deliver list now names
-them. Writing them in 8.5 would have been assembly that could not execute against a table
-that does not exist. Plan in
+personality *and* the ELF loader — was x86-gated until **8.9**, which wrote them. Writing
+them in 8.5 would have been assembly that could not execute against a table that did not
+exist; written in 8.9, they take their numbers from that table as assembler constants. Plan in
 `.sisyphus/plans/phase8-aarch64-parity.md` (v2, after five adversarial review passes — nine
 v1 claims and fourteen v2 claims were false, and the sub-phase order is reversed from v1).
 **Ten sub-phases plus a spike**, taking aarch64 from the Phase 7 ring-0 core to full amd64
@@ -616,18 +781,24 @@ a device untrusted *means* — fails the build with a message naming both fixes.
 Mutation-tested: flipping it produces `error[E0080]` carrying those instructions.
 
 Parity has one measurable definition — `test_runner`'s `SKIPPED` list empty on both
-architectures, i.e. 55/55 running on each. It is **42 running / 13 skipped** on aarch64
+architectures, i.e. 55/55 running on each. It is **46 running / 9 skipped** on aarch64
 today (16/39 before 8.3, 23/32 after it, 25/30 after 8.4c, 29/26 after 8.5d, 35/20 after
-8.6). Two of the 13 cannot be retired by porting (`test_pci_scan` and `test_syscall`) and
-are retired by reframing, each decided in the sub-phase that owns it; `test_linux_exec`'s
-TLS assertion is a third such decision, but that test is counted under 8.9 because the
-rest of it does need porting.
+8.6, 42/13 after 8.7). Two of the 9 cannot be retired by porting (`test_pci_scan` and
+`test_syscall`) and are retired by reframing, each decided in the sub-phase that owns it.
 
-The 11 that can be: 4 on `mod linux` (8.8/8.9), 7 on `mod container`/`mod mgmt` (8.10 —
-including `test_api_server`, which 8.6 misfiled under `net::socket` and 8.7 moved back). **Correcting the skip *reasons* is part of retiring
-skips** — 8.6 found eighteen of them asserting dependencies that had been satisfied for
-sub-phases, which is worse than a vague reason because it sends the next reader to the
-wrong module. Re-read the survivors whenever one is retired.
+`test_linux_exec`'s TLS assertion was listed here as a third such decision. **8.9 settled
+it and it did not need a different test**: the x86 assertion named the *mechanism*
+(`arch_prctl`), but the property behind it — the thread pointer is established and survives
+scheduling — holds on both, so the aarch64 payload writes `TPIDR_EL0` directly and earns
+the second half with a `sched_yield` the x86 payload never did. Same test, same fail code,
+and a kernel-side message that names neither mechanism.
+
+The 7 that remain and can be ported are all 8.10's: `mod container`/`mod mgmt`, including
+`test_api_server`, which 8.6 misfiled under `net::socket` and 8.7 moved back.
+**Correcting the skip *reasons* is part of retiring skips** — 8.6 found eighteen of them
+asserting dependencies that had been satisfied for sub-phases, which is worse than a vague
+reason because it sends the next reader to the wrong module. Re-read the survivors whenever
+one is retired.
 
 Note the denominator, and note that this line goes stale silently. It previously read
 "54/54" and "16 running / 38 skipped", wrong on both counts — `SUITE_SIZE` has been 55, and
@@ -635,7 +806,8 @@ Note the denominator, and note that this line goes stale silently. It previously
 had un-gated two. The suite itself asserts `TESTS.len() + SKIPPED.len() == SUITE_SIZE`
 before running anything, so the *kernel* cannot drift; this sentence can, and only reading
 it against a run catches that. (It then sat at "29 running / 26 skipped" through 8.6, which
-retired six. Three for three.)
+retired six. Three for three — and 8.7, 8.8 and 8.9 each updated it in the same commit as
+the code, which is the only thing that has ever kept it true.)
 
 **Phase 7 — aarch64 port: COMPLETE (ring-0 core).** A ring-0 kernel-core port to QEMU `virt`
 (ARM64); EL0/userspace, storage, networking and containers on ARM are a separate,

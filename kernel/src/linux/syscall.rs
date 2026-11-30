@@ -55,8 +55,16 @@ fn err(e: i64) -> u64 {
 }
 
 /// `arch_prctl` subfunction: set the `%fs` base (thread pointer / TLS).
+///
+/// x86_64 only, with `sys_arch_prctl` and its dispatcher arm: these are subfunction codes
+/// of a syscall that does not exist on aarch64, where the thread pointer lives in
+/// `TPIDR_EL0`. `cfg`'d rather than left to `allow(dead_code)` so that "this is absent on
+/// the other architecture" and "nobody happens to call this" stay distinguishable.
+#[cfg(target_arch = "x86_64")]
 const ARCH_SET_FS: u64 = 0x1002;
-/// `arch_prctl` subfunction: read the `%fs` base into a user pointer.
+/// `arch_prctl` subfunction: read the `%fs` base into a user pointer. x86_64 only; see
+/// [`ARCH_SET_FS`].
+#[cfg(target_arch = "x86_64")]
 const ARCH_GET_FS: u64 = 0x1003;
 
 /// `mmap` flag: anonymous mapping (not file-backed).
@@ -65,11 +73,44 @@ const MAP_ANONYMOUS: u64 = 0x20;
 /// Dispatch one Linux syscall. Reads the number/args from `frame` and writes the
 /// result (or `-errno`) into the frame's return slot via `set_ret`.
 pub fn dispatch(frame: &mut SyscallFrame) {
+    /// Run a possibly-blocking body with interrupts unmasked, restoring the mask after.
+    ///
+    /// A task that blocks with interrupts masked never gets a timer tick to be scheduled
+    /// off, so the node simply stops — which is why these arms unmask at all. What 8.9
+    /// added is the **re-mask**, and it is not symmetry for its own sake: on aarch64 the
+    /// SVC vector arrives with `DAIF.I` set and `exceptions.rs` asserts it is still set at
+    /// `eret`, because `ELR_EL1`/`SPSR_EL1` are single registers and the write-back before
+    /// `eret` is only atomic while interrupts are masked. x86's `sysretq` restores `IF`
+    /// from the saved `RFLAGS`, so leaving it set there is harmless, and that is why
+    /// `SYS_FUTEX` and `SYS_SCHED_YIELD` were a bare `irq::enable()` for four phases.
+    ///
+    /// They are therefore the first thing that broke when 8.9 routed aarch64's `svc` into
+    /// this dispatcher: `test_elf_exec` passed, then `linux-smoke`'s `sched_yield` returned
+    /// with `DAIF.I` clear and the kernel panicked in the exit tail — *loudly*, naming the
+    /// invariant, which is the assertion earning its keep. `arch::aarch64::syscall::
+    /// dispatch_native` has had exactly this helper, for exactly this reason, since 8.5b.
+    ///
+    /// A helper rather than a pair at each site, as there: a forgotten `disable()` becomes
+    /// a panic far from the arm that forgot it.
+    fn blocking<T>(body: impl FnOnce() -> T) -> T {
+        crate::arch::irq::enable();
+        let out = body();
+        crate::arch::irq::disable();
+        out
+    }
+
     // Filesystem syscalls (read/write/open/openat/close/fstat/lseek/getdents64/
     // getcwd/chdir/newfstatat/…) are serviced by the VFS-backed `fs` module,
     // which owns those numbers (Phase 5.2). If it doesn't recognise the number,
     // fall through to the process/memory/misc table below.
-    if let Some(r) = super::fs::dispatch(frame.nr(), frame) {
+    //
+    // Wrapped in `blocking` since 8.9: every one of these can block on the ring-3
+    // filesystem server, and on aarch64 a task that blocks with `DAIF.I` set is never
+    // woken to be scheduled again. The native dispatcher wraps the same function for the
+    // same reason (`arch::aarch64::syscall::dispatch_native`'s filesystem arm) — this is
+    // the one place where the Linux path reaches blocking code that the native path had
+    // already had to think about, so the two now agree.
+    if let Some(r) = blocking(|| super::fs::dispatch(frame.nr(), frame)) {
         frame.set_ret(r);
         return;
     }
@@ -81,16 +122,19 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         // Accept mprotect/munmap as no-ops for now (W^X refinement + real unmap
         // are later work); returning success keeps allocators happy.
         SYS_MPROTECT | SYS_MUNMAP => frame.set_ret(0),
+        // x86_64 only, and not merely absent from aarch64's table — `arch_prctl` *is* the
+        // x86 TLS mechanism (`ARCH_SET_FS` writing `fs_base`). aarch64 keeps the thread
+        // pointer in `TPIDR_EL0`, plumbed per task by 8.4, and sets it through `clone`'s
+        // `tls` argument, so there is no syscall here to implement rather than one waiting
+        // to be ported.
+        #[cfg(target_arch = "x86_64")]
         SYS_ARCH_PRCTL => frame.set_ret(sys_arch_prctl(frame.arg0(), frame.arg1())),
         // isatty(): report "not a terminal" so stdio picks full buffering.
         SYS_IOCTL => frame.set_ret(err(ENOTTY)),
         // Threads + futex (Phase 5.3).
         SYS_CLONE => frame.set_ret(super::thread::sys_clone(frame)),
-        SYS_FUTEX => {
-            // FUTEX_WAIT may block, so enable interrupts first (like SYS_YIELD).
-            crate::arch::irq::enable();
-            frame.set_ret(super::thread::sys_futex(frame));
-        }
+        // FUTEX_WAIT may block; see `blocking`.
+        SYS_FUTEX => frame.set_ret(blocking(|| super::thread::sys_futex(frame))),
         SYS_SET_TID_ADDRESS => frame.set_ret(super::thread::sys_set_tid_address(frame.arg0())),
         SYS_GETTID => frame.set_ret(crate::sched::current_task_id() as u64),
         SYS_GETPID => frame.set_ret(pid.as_usize() as u64),
@@ -115,8 +159,7 @@ pub fn dispatch(frame: &mut SyscallFrame) {
         SYS_CLOCK_GETTIME => frame.set_ret(sys_clock_gettime(frame.arg1())),
         SYS_GETRANDOM => frame.set_ret(sys_getrandom(frame.arg0(), frame.arg1())),
         SYS_SCHED_YIELD => {
-            crate::arch::irq::enable();
-            crate::sched::yield_now();
+            blocking(crate::sched::yield_now);
             frame.set_ret(0);
         }
         // `exit` terminates just the calling thread (honouring CLONE_CHILD_
@@ -153,13 +196,30 @@ fn sys_kill(current: crate::process::ProcessId, target: u64, sig: u64, ret: &mut
     super::thread::exit_group(128 + sig);
 }
 
-/// Write a container's stdout/stderr (fd 1/2). Routes to the calling container's
-/// per-container capture buffer (Phase 6.2, keyed by container id so the log
-/// survives the process) and mirrors to the serial console. A non-container Linux
-/// process just reaches serial.
-fn console_write(bytes: &[u8]) {
-    let pid = crate::sched::current_process_id();
-    crate::container::registry::write_stdout(pid, bytes);
+/// Write a Linux process's stdout/stderr (fd 1/2).
+///
+/// On x86_64 this routes to the calling container's per-container capture buffer (Phase
+/// 6.2, keyed by container id so the log survives the process) and mirrors to the serial
+/// console; a non-container Linux process just reaches serial.
+///
+/// **On aarch64 it reaches serial only, because `mod container` is x86-gated until 8.10.**
+/// That is a real difference in behaviour rather than a stub: a Linux binary's output is
+/// still visible, and still visible *in the same place* for anything not running as a
+/// container, which is every Linux process this architecture can start today. What is
+/// missing is the capture buffer `docker logs` reads — and the test that depends on it,
+/// `test_container_logs`, is one of the seven still skipped here for 8.10.
+///
+/// 8.10 deletes this split: un-gating `mod container` makes the x86 arm correct for both.
+/// Deliberately *not* written as a trait or a registered sink, which would be scaffolding
+/// for one caller and one sub-phase.
+pub(super) fn console_write(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let pid = crate::sched::current_process_id();
+        crate::container::registry::write_stdout(pid, bytes);
+    }
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::serial::write_bytes(bytes);
 }
 
 /// `writev(fd, iov, iovcnt)` — gathered write of the `iovec[]` to fd 1/2.
@@ -273,6 +333,11 @@ fn sys_mmap(pid: process::ProcessId, len: u64, flags: u64, _fd: u64) -> u64 {
     base
 }
 
+// x86_64 only. `arch_prctl` *is* the x86 TLS mechanism, and its body reads and writes
+// `IA32_FS_BASE` through `sched::{set_current_fs_base, current_fs_base}`, which are
+// themselves x86-only — aarch64 keeps the thread pointer in `TPIDR_EL0` instead. The
+// dispatcher arm that calls this is `cfg`'d to match; see `linux::nr`.
+#[cfg(target_arch = "x86_64")]
 /// `arch_prctl(code, addr)` — set/get the `%fs` base for Linux TLS.
 fn sys_arch_prctl(code: u64, addr: u64) -> u64 {
     match code {

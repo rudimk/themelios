@@ -1131,6 +1131,106 @@ must fail on the swap, and a test that only checks "a thread ran" will not.
 **Riskiest unknown:** the `clone` order, precisely because the mechanism is invisible in
 every header the implementation will consult — it is a Kconfig symbol, not a number.
 
+##### 8.9 — OUTCOME: COMPLETE. 4 retired, **42 → 46 of 55**; amd64 stays 55/55.
+
+The numbers were generated, not typed: `include/uapi/asm-generic/unistd.h` was fetched from
+upstream and every name in `nr/x86_64.rs` resolved out of it mechanically, including the
+`__NR3264_*` indirection `mmap`, `fstat` and `lseek` reach their values through. **36 of 38
+resolved; the two that did not are `open` and `arch_prctl`.** All 14 values this plan's
+grounding section had verified by hand agreed with the header, and they are pinned as
+build-time assertions rather than recorded as having once been checked.
+
+**The `*at` enumeration the Deliver list asked for is done, and the answer is smaller than
+the list feared.** Enumerating `linux/fs.rs`'s path-taking entry points rather than
+discovering them one `ENOSYS` at a time: `open`, `openat`, `newfstatat`, `readlinkat`,
+`chdir`, `getcwd`. Every one but `open` exists in the generic table. The others the list
+names — `unlink`, `mkdir`, `readlink`, `chmod`, `access`, `rename`, `link`, `select`,
+`poll`, `pipe`, `dup2`, `getdents`, `epoll_*` — are **not implemented on either
+architecture**, so there was nothing to migrate, only one arm to `cfg`. A `cfg` rather than
+a sentinel: a sentinel that cannot collide with a real number still leaves the arm
+*reachable*.
+
+**Four things the plan did not have, each of which was load-bearing:**
+
+  * **`mod linux` compiled for aarch64 for all of 8.8 with the x86 ring-3 entry still in
+    it.** `linux::elf_trampoline` is private and was reached only from the four skipped
+    tests, so on aarch64 it was dead — never codegen'd, its `iretq` never handed to the
+    assembler. The build was green and the function was wrong. The only trace was
+    `warning: function 'elf_trampoline' is never used` on one architecture and not the
+    other. Worth generalising: on this port, a function dead on one arch and live on the
+    other is a port not yet attempted, not one that succeeded.
+  * **Nothing routed aarch64's `svc` into the Linux dispatcher.** `arch::aarch64::syscall::
+    dispatch` had no personality branch, so `mod linux` was compiled and unreachable. It
+    has to come *before* `dispatch_native`, because the two ABIs' numbers collide and the
+    process's personality — never the number — chooses the table. Same shape as the x86
+    dispatcher since 5.1.
+  * **The Linux dispatcher's interrupt discipline was x86's.** `SYS_FUTEX` and
+    `SYS_SCHED_YIELD` unmasked with a bare `irq::enable()` and never re-masked — fine on
+    x86, where `sysretq` restores `IF` from the saved `RFLAGS`; fatal here, where the SVC
+    vector arrives with `DAIF.I` set and `exceptions.rs` asserts it is still set at `eret`.
+    7.2's assertion caught it on the first run and named the invariant, which is that
+    assertion earning its keep three phases after it was written. Fixed with the same
+    `blocking()` helper `dispatch_native` has had since 8.5b — **and the Linux filesystem
+    arm needed it too**, which the panic did not reveal: those calls block on the ring-3 FS
+    server and the native dispatcher's equivalent arm was already wrapped.
+  * **`test_linux_threads` never exercised the futex join it is named for, and the join
+    path had a lost-wakeup race.** The smoke's old timing meant the child always exited
+    before the parent's first read of the join word, so the parent took the
+    already-cleared branch and `sys_futex`'s blocking path had never run. Its comment
+    asserted "on single-core this check + enqueue + block is non-preemptible, so no wakeup
+    is lost" — false, because the dispatcher's `SYS_FUTEX` arm calls `irq::enable()` before
+    it, exactly so the park can be preempted. The gate below forced the parent to park
+    first, which turned the dormant race into a deterministic hang of the amd64 suite, and
+    then into a fix (interrupts masked across re-check → enqueue → block).
+
+**One claimed finding was wrong, and recording it is worth more than the four above.** I
+read the context switch as restoring `TPIDR_EL0` without saving it and wrote that up as a
+real ABI divergence — the register is RW at EL0, aarch64 has no `arch_prctl` because
+userspace sets its own thread pointer with one `msr`, so an EL0 write should be lost at the
+first preemption. The reasoning was coherent, Linux's `tls_thread_switch` really does save
+it, and the apparent tell was the adjacent FPSIMD block claiming TPIDR used "the same
+ordering … for the same reason" while FPSIMD saved *and* restored.
+
+It is false. `arch::aarch64::exceptions`' stubs `mrs`/`msr` `TPIDR_EL0` on every exception
+entry and exit, so the register rides in the **interrupted task's own frame** and returns on
+`eret` whatever the scheduler did in between. `ExceptionFrame::tpidr_el0`'s docs state this
+exactly — "this field and that restore cover *different* transitions and both are needed" —
+and I edited the neighbouring file without reading them.
+
+The save shipped briefly with a confident rationale and was **mutation-tested: deleting it
+left the suite at 46/55 with `test_linux_exec` passing**, so it is removed. The payload's
+`sched_yield` stays, documented as what it is — the frame path and the scheduler restore
+interacting across a real reschedule, which the x86 payload never tests — rather than as
+pinning a save. Two notes for 8.10: a mutation test that *fails to fail* is a result, not a
+broken experiment, and the FPSIMD/TPIDR asymmetry that reads like a bug is correct design.
+
+**The falsifiability requirement is met, and meeting it needed one thing the plan did not
+anticipate.** `threads-smoke` now asserts that `CLONE_CHILD_SETTID` wrote the TID `clone`
+returned, at the address passed as `child_tid` — fail code 3. But that assertion is
+*racy on a correct kernel* unless the child is prevented from exiting first, since
+`CLONE_CHILD_CLEARTID` would zero the same word. So the payload gained a **start gate**:
+the child waits (bounded, by `sched_yield`, so a parent that already failed cannot hang the
+suite) until the parent opens it, and the parent opens it only after reading the TID. Added
+on **both** architectures, because `sys_clone` carries the position difference as a `#[cfg]`
+and an assertion on one side leaves the other side's branch unchecked.
+
+Worth noting against the plan's own framing: it was right that the join alone would not
+catch the swap, and right about *why* in a way that is sharper than written. Under the swap
+the join word is never written, so the parent's first read finds 0, concludes the child
+already exited, and the verdict then depends on scheduling order. The failure mode is not
+"the test passes" but "the test's answer is a coin flip", which is worse.
+
+**Two of the six payloads are staged on aarch64 without having run.** `isolation-smoke` and
+`confine-smoke` back `test_container_isolation` and `test_container_confinement`, both still
+skipped here for 8.10, so they are built, embedded and hash-pinned but unexecuted — the
+position `elf-smoke` held from 8.5c to 8.8, justified the same way and carrying the same
+caveat: "it builds" is not "it works". 8.10 proves them. Recorded here so that sub-phase
+does not read their silence as working, which is the same rule `elf_trampoline` taught.
+
+Deferred, unchanged: there is still no exception table on either architecture, so a user
+copy that faults is fatal, and the TOCTOU window between the `user_range_ok` walk and the
+copy is open. 8.6 recorded both; 8.9 touched neither.
+
 #### 8.10 — Containers, management API — **PARITY**
 
 Un-gate `mod container`, `mod mgmt`, the `api-server` spawn. Deliver: the container runtime;
@@ -1277,7 +1377,7 @@ The 39 entries, assigned. This table is the phase's progress bar and must sum to
 | ✅ **8.6 storage** | **6** (as projected) | **35** | **20** |
 | ✅ **8.7 networking** | **7** (as projected) | **42** | **13** |
 | ✅ 8.8 Linux dispatcher (amd64) | 0 (by design) | **42** | **13** |
-| 8.9 aarch64 Linux table | 4 | 46 | 9 |
+| ✅ **8.9 aarch64 Linux table** | **4** (as projected) | **46** | **9** |
 | **8.10 containers + mgmt** | **7** | **53** | **2** |
 | reframed, not ported | 2 | 55 | 0 |
 
@@ -1322,8 +1422,15 @@ the decision made in the sub-phase that owns it rather than discovered at the pa
   transport-discovery test with per-arch bodies.
 - **`test_syscall`** (8.4) — pure x86 MSR verification (`EFER`/`STAR`/`LSTAR`/`FMASK`),
   never enters ring 3. Becomes a different test under the same name.
-- **`test_linux_exec`**'s TLS assertion (8.9) — asserts `arch_prctl(SET_FS)`, which has no
-  aarch64 analog.
+- **`test_linux_exec`**'s TLS assertion (8.9) — asserted `arch_prctl(SET_FS)`, which has no
+  aarch64 analog. **Settled in 8.9, and it did not need a different test.** The assertion
+  the x86 payload made was about the *mechanism*; the property behind it — the thread
+  pointer is established and survives scheduling — holds on both. So the aarch64 payload
+  writes `TPIDR_EL0` directly (there is no syscall to call, the register being RW at EL0)
+  and then earns "survives scheduling" explicitly with a `sched_yield` between the write
+  and the read-back, which the x86 payload never did. Same fail code, same test name, and
+  the kernel-side message now names neither mechanism. That `sched_yield` is what caught
+  the context switch restoring `TPIDR_EL0` without saving it.
 
 **The most consequential correction v1's ratchet needed:** v1 credited all 19 storage and
 network skips to the post-EL0 sub-phases. **Six of them need no EL0 at all** —

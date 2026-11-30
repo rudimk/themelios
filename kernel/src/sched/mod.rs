@@ -174,9 +174,7 @@ pub fn init() {
         process_id: ProcessId::KERNEL,
         #[cfg(target_arch = "x86_64")]
         fs_base: 0,
-        #[cfg(target_arch = "x86_64")]
         clone_entry: None,
-        #[cfg(target_arch = "x86_64")]
         clear_child_tid: 0,
         // EL0 state, aarch64 only. The bootstrap task never runs at EL0, so it has no
         // user address space: root 0 means "kernel task, leave TTBR0 alone".
@@ -261,7 +259,6 @@ pub fn set_task_fs_base(id: TaskId, fs_base: u64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Record a `clone`-created thread's ring-3 entry `(rip, rsp)` (Phase 5.3). The
 /// [`thread_trampoline`](crate::linux::thread::thread_trampoline) reads it back.
 pub fn set_task_clone_entry(id: TaskId, rip: u64, rsp: u64) {
@@ -272,7 +269,6 @@ pub fn set_task_clone_entry(id: TaskId, rip: u64, rsp: u64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Set a task's `CLONE_CHILD_CLEARTID` futex word address (Phase 5.3).
 pub fn set_task_clear_child_tid(id: TaskId, addr: u64) {
     let mut guard = SCHEDULER.lock();
@@ -282,7 +278,6 @@ pub fn set_task_clear_child_tid(id: TaskId, addr: u64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Read the current task's `clone` entry `(rip, rsp)`, if it was created by
 /// `clone` (used by the thread trampoline to enter ring 3).
 pub fn current_clone_entry() -> Option<(u64, u64)> {
@@ -295,7 +290,6 @@ pub fn current_clone_entry() -> Option<(u64, u64)> {
         .and_then(|t| t.clone_entry)
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Read (and clear) the current task's `clear_child_tid` address — called on
 /// thread exit so the kernel can zero + futex-wake the join word exactly once.
 pub fn take_current_clear_child_tid() -> u64 {
@@ -310,7 +304,6 @@ pub fn take_current_clear_child_tid() -> u64 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Set the current task's `clear_child_tid` (Linux `set_tid_address`).
 pub fn set_current_clear_child_tid(addr: u64) {
     let mut guard = SCHEDULER.lock();
@@ -337,6 +330,23 @@ pub fn set_task_user_space(task_id: task::TaskId, root: u64, asid: u16) {
         task.ttbr0_root = root;
         task.asid = asid;
     }
+}
+
+/// Set a task's userspace TLS base, whichever register that is on this architecture.
+///
+/// x86_64 writes `fs_base` (restored to `IA32_FS_BASE` on every context switch); aarch64
+/// writes `tpidr_el0`. Added in 8.9 so `linux::thread::sys_clone` can honour
+/// `CLONE_SETTLS` without naming an architecture — it was calling `set_task_fs_base`
+/// directly, which does not exist on aarch64.
+///
+/// The two are exact analogs and for the same reason: both are global registers that
+/// `switch_context` does not save, so the scheduler reloads them per task. See
+/// `Task::fs_base` and `Task::tpidr_el0`.
+pub fn set_task_user_tls(id: TaskId, value: u64) {
+    #[cfg(target_arch = "x86_64")]
+    set_task_fs_base(id, value);
+    #[cfg(target_arch = "aarch64")]
+    set_task_tpidr_el0(id, value);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -925,9 +935,7 @@ fn create_task(sched: &mut Scheduler, name: &str, entry: fn()) -> TaskId {
         process_id: ProcessId::KERNEL, // Default to kernel process; caller can override
         #[cfg(target_arch = "x86_64")]
         fs_base: 0, // set by arch_prctl(ARCH_SET_FS) for Linux TLS (Phase 5.1)
-        #[cfg(target_arch = "x86_64")]
         clone_entry: None, // set by Linux clone() for thread tasks (Phase 5.3)
-        #[cfg(target_arch = "x86_64")]
         clear_child_tid: 0,
         // EL0 state, aarch64 only. A freshly created task is a kernel task; an EL0
         // address space is attached explicitly by `set_task_user_space`.

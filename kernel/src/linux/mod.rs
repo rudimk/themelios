@@ -67,20 +67,48 @@ pub fn spawn_loaded(name: &str, pid: ProcessId) {
 
 /// Trampoline that drops a freshly-spawned task into ring 3 at its process's
 /// loaded ELF entry point. Runs in kernel mode within the process's address
-/// space (the scheduler switches CR3 by the task's `process_id` before it runs),
-/// builds an `iretq` frame from the recorded `(entry_rip, entry_rsp)`, and never
-/// returns.
+/// space (the scheduler installs it — CR3 on x86 from the task's `process_id`,
+/// `TTBR0_EL1` on aarch64 from the root `spawn_in_process` copied into the task)
+/// and never returns.
 ///
 /// Distinct from the servers' `server_trampoline`, which hardcodes the fixed
 /// load address — an ELF's entry/stack are per-image, read from the process.
+///
+/// ## Why this is arch-split, and how 8.9 found out
+///
+/// The ring 0→3 transition is the one thing in this module that cannot be written once:
+/// `iretq` pops a five-word frame the caller pushes, `eret` reads `ELR_EL1`/`SPSR_EL1`.
+/// 8.4d built the aarch64 side as `enter_el0`, and `linux::thread::thread_trampoline` has
+/// used it since 8.9 un-gated this module.
+///
+/// What is worth recording is that **the arm64 kernel built for a whole sub-phase with the
+/// x86 version of this function in it**, because 8.8 un-gated `mod linux` while the four
+/// tests that reach `spawn_loaded` stayed skipped: a private function nothing calls is
+/// never codegen'd, so its `asm!` is never handed to the assembler. The build was green and
+/// the `iretq` was unassembled. The signal was in the warning list the whole time —
+/// `warning: function 'elf_trampoline' is never used` on aarch64 and not on x86 — which is
+/// the general rule worth keeping: on this port, a function dead on one architecture and
+/// live on the other is a port that has not been attempted, not one that succeeded.
 fn elf_trampoline() {
     let pid = crate::sched::current_process_id();
     let (user_rip, user_rsp) =
         process::user_entry(pid).expect("elf_trampoline: process has no recorded ELF entry");
 
+    // The ELF's entry takes its arguments off the initial stack `build_initial_stack`
+    // laid out (`argc` at `[sp]`), not in registers, so all four are zero here. A Linux
+    // binary's `_start` reads `x0` as nothing in particular.
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the ELF's code and stack pages were mapped USER in this process's address
+    // space by the loader, and that address space is installed because `schedule()`
+    // resolved it from this task's `ttbr0_root` before the trampoline ran. Never returns.
+    unsafe {
+        crate::arch::aarch64::syscall::enter_el0_with_args(user_rip, user_rsp, [0, 0, 0, 0]);
+    }
+
     // SAFETY: the ELF's code/stack pages were mapped USER in this process's
     // address space by the loader; the selectors match the ring-3 GDT entries
     // (DPL=3). `iretq` performs the ring 0→3 transition atomically.
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
             "push {ss}",
