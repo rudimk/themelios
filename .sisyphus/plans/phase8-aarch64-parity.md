@@ -1263,6 +1263,122 @@ container runs on an ARM node and `GET /containers/json` returns it. Update `CLA
 `test_runner.rs` asserting no test named in a committed `PORTED_IN_PHASE8` list contains a
 `#[cfg]` or an arch-conditional early return within its function body.
 
+##### 8.10 — OUTCOME: COMPLETE. **PARITY.** 7 retired, **46 → 54 of 55, `SKIPPED` empty.**
+
+```
+amd64:   55 passed, 0 failed, 0 skipped, 0 arch-only, 55 total
+aarch64: 54 passed, 0 failed, 0 skipped, 1 arch-only, 55 total
+```
+
+`mod container` and `mod mgmt` un-gated with **zero code changes**, the third time in four
+sub-phases (`mod fs` 8.6, `net::socket` 8.7). So did `bring_up_ext2_mount`, the seven
+tests, the four shell commands and the api-server spawn — that last exactly as 8.7
+predicted when it extracted `boot_userspace`: one `cfg` deleted, no new code.
+
+**`shell/mod.rs` went from 20 `#[cfg]` sites to 2, and the acceptance criterion's prose
+exception was wrong.** It named three sites in `shell::init` as "legitimately
+architecture-specific". One was not: the shell's `assign_task_to_kernel` call was gated on
+"aarch64 has process *identity* but no process table to register with", which 8.5d
+falsified — and the aarch64 boot path has called `assign_task_to_kernel(0)` and `(1)` ever
+since, so the table was there and only the shell was missing from it. `procs` listed one
+fewer task under PID 0 on aarch64 for five sub-phases. The two that remain genuinely are
+per-arch. **This is the entry worth carrying forward from the whole plan:** a prose
+exception is compiled against nothing, which is why 8.10's own exception is machine-checked
+instead (see `ARCH_ONLY` below).
+
+**The two reframings needed different answers, and the plan assumed they were one problem.**
+
+* **`test_syscall` is genuinely portable** and now runs on both. The property is "the
+  syscall entry mechanism is configured and its dispatcher behaves", which holds anywhere
+  there are syscalls; only the registers differ. The aarch64 body checks `VBAR_EL1` against
+  the installed vector table and its 2 KiB alignment (which the register silently requires),
+  then drives `dispatch` with a synthetic frame: `SYS_NULL` → 0, an unimplemented number →
+  `ENOSYS`. Its docs state which part of the x86 body it does *not* reproduce — the real
+  ring-3 round trip — and where that coverage lives instead (`el0_ipc` and the EL0 soak,
+  boot gates the CI smokes assert), rather than letting a green line imply equivalence.
+* **`test_pci_scan` cannot be reframed honestly.** Its three assertions are that config
+  space is readable, that a VirtIO-vendor device exists, and that one has a non-zero BAR.
+  The first and third are facts *about PCI*. The two that would survive translation are
+  already asserted on both architectures by `test_virtio_discovery` (the exact device
+  multiset, through the discovery seam) and `test_virtio_transport` (open the transport,
+  negotiate features, set up a virtqueue, set `DRIVER_OK` — strictly more than "a BAR is
+  non-zero"). An aarch64 body for this name would assert what two other tests already
+  assert, to make a list read empty: **the plan's own loophole in a different costume** —
+  not an early `return Ok(())`, but a passing line carrying no information.
+
+So `ARCH_ONLY` joins `SKIPPED` as a distinct category, counted in `run_tests`' opening
+assertion (`TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE`) and reported as `[ARCH]`. A skip is
+work outstanding; an arch-only entry is a decision with its reason. **Parity stays defined
+as `SKIPPED` empty**, which it is.
+
+**The loophole lint is implemented narrower than written, and mutation-tested.** Banning
+`#[cfg]` in a ported test's body flags five tests, four of them honest — `test_interrupts`,
+`test_page_tables`, `test_shared_memory` and `test_syscall` each assert a property both
+arches have through mechanisms that differ, so the per-arch arms *are* the work; the fifth,
+`test_audit`, matches inside a comment. A lint that flags correct code is one somebody
+deletes, or one that pressures the next author to weaken a test to quiet it. It therefore
+looks for the cheat's shape — an aarch64-gated arm whose body is `Ok(())`, `return Ok(())`
+or `{}` — with comments stripped. Zero hits across all 55 bodies, committed while clean so
+the first thing it reports is a regression. Injecting the cheat into `test_container_run`
+fails it by name.
+
+**Three defects the trackers had predicted, each confirmed by measurement:** `console_write`'s
+aarch64 arm reaching serial with no capture buffer (8.9 said un-gating deletes the split;
+the first run failed `test_container_logs` and nothing else), `SYS_MGMT` answering `ENOSYS`
+as the last entry in the aarch64 dispatcher's explicit list, and the arm64 test path never
+spawning the host-side TCP peer (8.7's Deliver list asked for it; CLAUDE.md said it moves
+with `test_api_server`, and it did).
+
+**Four things the plan did not have:**
+
+* **The mgmt ABI had two unsynchronised copies of its nine verb selectors** — the kernel's
+  and `libthemelios`', under a comment admitting "kept in sync by hand, like the other
+  proto tables". They agreed, 9 for 9. Now single-sourced into `arch/syscall_abi.rs`. The
+  hazard is not a wrong number but what one does: slot 0 selects the verb, so drift means
+  the api-server asks for `list` and the kernel performs `create`, succeeding at the wrong
+  thing. Both hash manifests matched unchanged afterwards, which is the evidence the move
+  was value-preserving.
+* **`arg_native5`**, added here with its first consumer, as `arg_native4`'s docs required.
+  `libthemelios` passes `[op, cap, in_ptr, in_len, out_len, out_ptr]`, so the output
+  *pointer* is native slot 5 and the *capacity* slot 4 — crossed against the Linux
+  `arg4`/`arg5`. Confusing them hands `emit` the capacity as an address: a wild kernel write
+  into ring 3, amd64-only, invisible to an arm64 run. 8.7's `SYS_SENDTO`-to-port-0 bug one
+  register over.
+* **The host peer's retry window was a hard-coded 85 s**, about half the amd64 suite's
+  budget and fine for its only caller. The arm64 suite's budget is 1200 s and reaches
+  `test_api_server` near the end of a ~600 s run, so the peer had long exited and the guest
+  waited forever — a hang rather than a failure, because nothing in the guest distinguishes
+  "the host has not connected yet" from "the host never will". The same mis-sizing 8.6 and
+  8.7 made six times between them, so the deadline is now the caller's own suite budget,
+  shared through one named constant.
+* **The readiness gate broke silently when this sub-phase appended to `boot_userspace`.**
+  8.7's gate keyed on the last line that function printed; 8.10 added the api-server spawn
+  after it, so the gate went back to firing mid-spawn and 8.7's documented corruption
+  returned — `cat /docs/readme.txt` failed in a run that had passed minutes before. Keying
+  on a line that moves whenever a step is appended was the bug; `boot_userspace` now prints
+  its own end-of-bring-up sentinel.
+
+**`run` from the shell halts the machine, on both architectures, and has since Phase 5.**
+The demo image's `/init` is `embedded::LINUX_SMOKE` (`container::demo_bundle`) — a test
+payload that reports by writing to a page the kernel maps for it at `0x0600_0000`, with
+`0x0600_0800` as its TLS base. The tests map a `SharedRegion` there first; the shell's `run`
+does not, so `/init` faults at once (measured: `FAR_EL1 = 0x0600_0800`, translation fault,
+from `ELR_EL1 = 0x0021_01a4` inside the payload's own `_start`). It is then fatal on
+aarch64 under the 7.2 handler **and on amd64**, whose `idt.rs` treats every exception but
+`#BP` as fatal *without testing whether the fault came from ring 3*. I guessed amd64 would
+merely kill the task and checked instead of asserting it; it does not.
+
+Two separable problems, neither 8.10's and both now measured: the demo image needs a
+payload that is a program rather than a test fixture, and **neither architecture recovers
+from a userspace fault by killing the process.** The second is the more serious and belongs
+to whatever phase takes robustness. The container runtime itself is proven on ARM by
+`test_container_run`.
+
+**Not enforced in CI yet:** the lint is an `xtask` unit test, and CI runs no
+`cargo test -p xtask`, so it and the three existing unit tests — including 8.9's guard
+against the smoke-ELF lists diverging — have never run there. One workflow line fixes all
+four.
+
 ---
 
 ### Tier 5 — real ARM server hardware — **NOT PLANNED**
@@ -1378,8 +1494,8 @@ The 39 entries, assigned. This table is the phase's progress bar and must sum to
 | ✅ **8.7 networking** | **7** (as projected) | **42** | **13** |
 | ✅ 8.8 Linux dispatcher (amd64) | 0 (by design) | **42** | **13** |
 | ✅ **8.9 aarch64 Linux table** | **4** (as projected) | **46** | **9** |
-| **8.10 containers + mgmt** | **7** | **53** | **2** |
-| reframed, not ported | 2 | 55 | 0 |
+| ✅ **8.10 containers + mgmt** | **7** | **53** | **2** |
+| ✅ reframed, not ported | **1 ported (`test_syscall`), 1 arch-only (`test_pci_scan`)** | **54 + 1** | **0** |
 
 `7 + 2 + 4 + 6 + 7 + 4 + 7 + 2 = 39`. ✓
 

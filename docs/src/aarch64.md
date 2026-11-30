@@ -2,7 +2,7 @@
 
 ThemeliOS targets x86_64 first and aarch64 second. This chapter describes what the ARM64 port *is*, what it deliberately is not, and the handful of architectural differences that shaped it.
 
-> **Status**: Phase 8 in progress. The port has a **ring-0 kernel core**, **EL0 userspace**, a **working storage stack** (8.6), **working networking** (8.7) and, as of 8.9, the **Linux syscall personality**: the kernel mounts a SquashFS root under a RAM overlay plus an ext2 data volume, obtains a DHCP lease through a ring-3 smoltcp server, answers `ls`/`cat`/`stat`/`write` and `ifconfig`/`ping`/`tcpconnect` at the shell, and loads and runs unmodified aarch64 Linux ELF binaries at EL0 — `openat`/`read`, `brk`, `mmap`, `clone`+`futex` threading and TLS all work. Containers and the management API on ARM are still deferred (8.10).
+> **Status**: **Phase 8 complete — aarch64 is at parity with amd64.** The port has a ring-0 kernel core, EL0 userspace, storage, networking, the Linux syscall personality, OCI containers and the Docker-compatible management API. The kernel mounts a SquashFS root under a RAM overlay plus an ext2 data volume, obtains a DHCP lease through a ring-3 smoltcp server, loads and runs unmodified aarch64 Linux ELF binaries at EL0, runs containers, and serves the management API from a ring-3 `api-server` holding a capability. The 55-test suite runs with **nothing skipped** on either architecture.
 
 ## Scope, stated plainly
 
@@ -34,7 +34,7 @@ boot there may well report `timer: FAIL — 0 IRQs` and run cooperatively. The n
 step is booting the same image with `-accel tcg` instead of `-accel hvf`: if the timer works
 under TCG, the problem is interrupt injection rather than this port's GIC or timer setup.
 
-The suite runs **46 of 55** here as of 8.9, with 9 written skips (16 when Phase 8 opened, 29 after 8.5, 35 after 8.6, 42 after 8.7). amd64 runs 55/55.
+The suite runs **54 of 55** here as of 8.10, with **zero skips** — the progression was 16 when Phase 8 opened, 29 after 8.5, 35 after 8.6, 42 after 8.7 and 46 after 8.9. amd64 runs 55/55. The one test not run here is `test_pci_scan`, reported as `[ARCH]` rather than `[SKIP]`: PCI config space and BARs do not exist on QEMU `virt`, and what it would assert in translation is already asserted on both architectures by `test_virtio_discovery` and `test_virtio_transport`.
 
 (Phase 7 shipped this chapter saying 16 passed / 38 skipped. The passing count was right for the time; the skip count never was — 16 + 38 is 54, and the suite was 55. Corrected along with the 8.3 figures, and updated again at 8.5d and 8.6. These numbers are prose and go stale silently; the suite asserts its own arithmetic at startup, so trust a run over this paragraph.)
 
@@ -54,7 +54,7 @@ The suite runs **46 of 55** here as of 8.9, with 9 written skips (16 when Phase 
 | Filesystems | ✅ | ✅ (8.6 — SquashFS root + RAM overlay + ext2 `/data`, ring-3 servers, FS syscalls from EL0) |
 | Sockets, TCP/IP | ✅ | ✅ (8.7 — `net::socket` un-gated, ring-3 smoltcp server, DHCP, socket syscalls from EL0) |
 | Linux syscall personality, ELF loader | ✅ | ✅ (8.9 — `linux::nr::aarch64`, the personality branch in the aarch64 dispatcher, aarch64 `_start` routines for all six smoke payloads) |
-| Containers, management API | ✅ | deferred (8.10) |
+| Containers, management API | ✅ | ✅ (8.10 — `mod container` + `mod mgmt` un-gated, containers run at EL0, `api-server` serves the Engine API) |
 
 ## How the code is organised
 
@@ -208,19 +208,30 @@ the paragraph is reproduced in the previous sentence rather than quietly replace
 the pattern is the point: prose about what is unfinished is exactly the prose that nothing
 checks.
 
-As of 8.9 the remaining work on this architecture is one sub-phase and one open bug:
+**Phase 8 is complete.** The Linux personality landed in 8.8–8.9: 8.8 made `mod linux`
+arch-neutral, and 8.9 built the aarch64 number table (`asm-generic/unistd.h`, a genuinely
+second table — not one of the 36 shared calls agrees with x86_64), added the personality
+branch that routes `svc` into it, and wrote the five deferred `_start` routines against it.
+8.10 then un-gated `mod container` and `mod mgmt`, which needed no code changes, and moved
+the management syscall's dispatcher out of the x86 module so both architectures call one
+function. Container images must be **aarch64** images.
 
-- **8.10 — containers and the management API.** The parity gate. `mod container` could not
-  un-gate before `mod linux` did, because a container's whole job is to execute an
-  unmodified Linux binary; 8.9 removed that blocker, so what is left is the container
-  runtime, the registry client, the management ABI and its sentinel capability, and the
-  `api-server` at EL0 — plus the six shell commands no earlier sub-phase claims. Container
-  images must be **aarch64** images.
+Three things are known-broken or uncovered rather than done, and are recorded here so they
+are not mistaken for parity:
 
-The Linux personality itself landed in 8.8–8.9. 8.8 made `mod linux` arch-neutral; 8.9
-built the aarch64 number table (`asm-generic/unistd.h`, a genuinely second table — not one
-of the 36 shared calls agrees with x86_64), added the personality branch that routes `svc`
-into it, and wrote the five deferred `_start` routines against it.
+- **The `run` shell command halts the machine, on both architectures, and has since Phase
+  5.** The demo image's init program is a test payload that reports results by writing to a
+  page the kernel maps for it; the tests map it and the shell does not, so it faults
+  immediately. Neither architecture recovers from a userspace fault by killing the process —
+  an unhandled ring-3 fault is fatal on aarch64 under the Phase 7.2 handler and on amd64
+  under `idt.rs`, which does not test whether the fault came from ring 3. The container
+  runtime itself works; this is the shell path into it.
+- **No amd64 shell smoke exists**, so the x86 interactive path is unverified by CI. aarch64
+  has `arm64-shell-smoke`, which drives eleven commands over the serial console with
+  asserted output; there is no counterpart.
+- **`cargo test -p xtask` does not run in CI**, so the harness's own unit tests — including
+  the guard against the two architectures' staged-payload lists diverging, and the lint
+  against retiring a test by weakening it — have never run there.
 
 The open bug is **timer-interrupt delivery under HVF on Apple Silicon** — see the caveat
 near the top. It is not on the parity path (QEMU/TCG and UTM both tick), and it is not
