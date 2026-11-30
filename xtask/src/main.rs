@@ -1062,7 +1062,7 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
     // CLAUDE.md recorded this as moving with the test: 8.7's Deliver list asked for the
     // host-peer thread, and when `test_api_server` was reassigned from 8.7 to 8.10 the
     // thread was named as moving with it. It did.
-    spawn_tcp_test_peer();
+    spawn_tcp_test_peer(ARM64_SUITE_BUDGET_SECS);
     cmd.args(["-display", "none"]);
     cmd.arg("-serial").arg(format!("file:{}", serial_log.display()));
 
@@ -1101,7 +1101,7 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
     // suite). Note the workflow's `timeout-minutes` must stay above it, or GitHub kills
     // the job before the harness can time out and dump the serial log — a worse diagnostic
     // than the harness's own. At this budget that means **30 minutes**, not 20.
-    let deadline = Duration::from_secs(1200);
+    let deadline = Duration::from_secs(ARM64_SUITE_BUDGET_SECS);
     let start = Instant::now();
     let mut exited = false;
     // Progress tracking, so the verdict below can distinguish "stalled" from "still
@@ -1175,7 +1175,27 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
         println!("aarch64 suite passed.");
         return;
     }
-    if exited {
+    if exited && serial.trim().is_empty() {
+        // **QEMU never ran the kernel at all** (8.10). Distinguished from the branch below
+        // because the two have nothing in common: an empty serial log means QEMU exited
+        // before the first `println!` in early boot, which it does when it cannot start —
+        // a held image lock, missing firmware, a rejected device argument. Blaming the
+        // kernel there sends the reader to disassemble a kernel that never executed.
+        //
+        // Measured: an 8.10 run hit exactly this when a stale QEMU still held the scratch
+        // image's write lock, and the harness reported "the kernel died partway through
+        // the suite". QEMU's own message — `Failed to get "write" lock` — was two lines
+        // above, on stderr, saying precisely what was wrong. Third correction to this
+        // verdict logic, after the hang-versus-slow split and the quiet threshold; the
+        // pattern is that inferring a cause from one bit of information states it too
+        // confidently.
+        eprintln!(
+            "aarch64 suite FAILED: QEMU exited without producing any serial output, so \
+             the kernel never ran. This is a QEMU launch failure, not a kernel fault — \
+             read QEMU's own stderr above (a held image lock from a previous run, missing \
+             firmware, or a rejected -device argument)."
+        );
+    } else if exited {
         eprintln!(
             "aarch64 suite FAILED: QEMU exited without printing a verdict — the kernel \
              died partway through the suite (look for a panic or an exception above)."
@@ -1242,6 +1262,18 @@ fn tcp_test_host_port() -> u16 {
         Err(_) => 15007,
     }
 }
+/// How long the aarch64 suite may run before the harness calls it hung.
+///
+/// Named rather than written twice because two things need it: the harness's own deadline
+/// and `spawn_tcp_test_peer`'s retry window, which has to outlast the whole suite because
+/// the test it serves runs near the end of one. See that function's docs for what happened
+/// when the two were separate numbers.
+///
+/// ~2.1x the measured CI figure, the same ratio amd64 has (180 s for an ~83 s suite). The
+/// workflow's `timeout-minutes` must stay above it, or GitHub kills the job before the
+/// harness can time out and dump the serial log — at this budget that means 30 minutes.
+const ARM64_SUITE_BUDGET_SECS: u64 = 1200;
+
 /// Guest TCP port the api-server test listens on (reuses the existing hostfwd).
 const TCP_TEST_GUEST_PORT: u16 = 7;
 
@@ -1268,7 +1300,21 @@ const API_TEST_REQUESTS: &[&[u8]] = &[
 /// connect until the guest is listening. Failures are silent — the guest asserts the
 /// response statuses via the api-server's result page; this thread only drives the
 /// connections in order.
-fn spawn_tcp_test_peer() {
+///
+/// # `wait_secs` is the caller's suite budget, not a constant (8.10)
+///
+/// This was a hard-coded 85 s, which is about half the amd64 suite's 180 s budget and
+/// fine for the only caller it had. 8.10 gave it a second caller, and the arm64 suite's
+/// budget is **1200 s** — it reaches `test_api_server` near the end of a ~600 s run, by
+/// which time an 85 s peer has long exited. The guest then waits for a connection that
+/// will never come, which is a hang rather than a failure: nothing in the guest can tell
+/// "the host has not connected yet" from "the host never will".
+///
+/// That is the same mistake this port has made repeatedly — a duration sized against amd64
+/// timing and then applied to an architecture an order of magnitude slower under TCG; 8.6
+/// and 8.7 between them mis-sized six. So the deadline is now the caller's own suite
+/// budget, passed in, and the two cannot drift apart.
+fn spawn_tcp_test_peer(wait_secs: u64) {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
@@ -1299,12 +1345,12 @@ fn spawn_tcp_test_peer() {
         }
     }
 
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let sa: SocketAddr = match format!("127.0.0.1:{}", tcp_test_host_port()).parse() {
             Ok(a) => a,
             Err(_) => return,
         };
-        let deadline = Instant::now() + Duration::from_secs(85);
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
         // Send the requests in order, one connection each. The guest serves them in
         // accept order, so response i corresponds to request i.
         let mut next = 0usize;
@@ -2960,7 +3006,7 @@ fn cmd_test(args: &[String]) {
     // listener (via the hostfwd above), send a known payload, and read the echo.
     // The guest asserts it received the payload; this thread just drives the
     // connection. It retries until the guest is listening, then stops.
-    spawn_tcp_test_peer();
+    spawn_tcp_test_peer(timeout_secs);
 
     let child = cmd
         .stdout(process::Stdio::inherit())
