@@ -656,6 +656,22 @@ fn boot_userspace() {
             grant_management: true,
         });
     }
+
+    // **The end-of-bring-up sentinel. Do not key anything on an earlier line.**
+    //
+    // `cargo xtask arm64-shell-smoke` gates on this before it types a command, because
+    // commands issued while a ring-3 server is still being spawned come back wrong,
+    // intermittently and silently — `cat /version` printing nothing, `stat` reporting 0
+    // bytes, with no error from either. 8.7 found that, recorded it as a real defect still
+    // unfixed, and closed the window by gating on the last line this function printed.
+    //
+    // Which is exactly why the gate needs a line of its own rather than the last step's.
+    // 8.7's gate named `boot_net`'s "net server spawned (DHCP)"; 8.10 appended the
+    // api-server spawn *after* it, and the gate silently went back to firing mid-spawn —
+    // caught because `cat /docs/readme.txt` failed in a smoke run that had passed minutes
+    // earlier. The next sub-phase to append a bring-up step would have done it again. This
+    // line moves with the function instead.
+    println!("Userspace bring-up complete.");
 }
 
 // ----- Panic handler -----

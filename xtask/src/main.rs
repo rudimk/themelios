@@ -885,6 +885,49 @@ const SHELL_DRIVE: &[(&str, &str)] = &[
     // by default. The marker is the **received** line rather than the connected one,
     // because bytes coming back prove the handshake completed and then carried data.
     ("tcpconnect 10.0.2.2 14999", "tcpconnect: received"),
+    // --- The container commands, added in 8.10 ---
+    //
+    // **These exist because the suite structurally cannot cover them**, and this port has
+    // been bitten by that twice. Test mode never calls `boot_userspace`, so nothing in the
+    // suite touches the shell dispatcher; 8.6 un-gated six filesystem commands and left
+    // them inert because the aarch64 boot path never called `fs::boot_storage()`, and 8.7
+    // repeated it exactly with `net::boot_net()` — both times while the suite read green.
+    // 8.10 un-gates four more commands *and* the api-server spawn inside that same
+    // function, so it is the third sub-phase in a row where the only thing that can catch
+    // an inert command is a smoke that types it.
+    //
+    // It is also the plan's own acceptance criterion for this sub-phase, in its words: "a
+    // container runs on an ARM node". The suite proves the container runtime through
+    // kernel-side calls (`test_container_run`); this proves the path a human would use.
+    //
+    // Markers avoid the echo trap the storage steps above document: the shell echoes what
+    // is typed, so "ps" as a marker would pass against the echo alone. The empty-registry
+    // line is printed only by `cmd_ps` reaching `container::registry`, which is the thing
+    // worth proving here — `mod container` is live on the path a human uses, not merely
+    // linked.
+    //
+    // **`run` is deliberately NOT driven, and the reason is a defect this smoke found.**
+    // The demo image's `/init` is `embedded::LINUX_SMOKE` (`container::demo_bundle`), a
+    // Phase 5.1 *test payload* that reports its result by writing to a page the kernel maps
+    // at `0x0600_0000` and uses `0x0600_0800` as its TLS base. `test_linux_exec` and
+    // `test_container_run` map a `SharedRegion` there before launching it; the `run` shell
+    // command does not, because nothing told it to. So `/init` faults immediately —
+    // measured, with `FAR_EL1 = 0x0000_0000_0600_0800`, a translation fault at exactly
+    // that address, from `ELR_EL1 = 0x0021_01a4` inside the payload's own `_start`.
+    //
+    // It then takes the machine down, and **on both architectures**: aarch64's 7.2 handler
+    // treats an unhandled data abort from a lower EL as fatal, and x86's `idt.rs` treats
+    // every exception but `#BP` the same way *without testing whether the fault came from
+    // ring 3* ("FATAL — halting CPU"). So `run` has been unusable from the shell since
+    // Phase 5 on amd64 too, unnoticed because no amd64 shell smoke exists — a gap CLAUDE.md
+    // has recorded since 8.7.
+    //
+    // Two separable problems, neither of them 8.10's to fix and both now measured rather
+    // than suspected: the demo image needs a payload that is a program instead of a test
+    // fixture, and neither architecture recovers from a userspace fault by killing the
+    // process. The container runtime itself is proven on ARM by `test_container_run`,
+    // which is the plan's acceptance criterion and does pass.
+    ("ps", "No containers."),
 ];
 
 const AARCH64_BOOT_FAILURES: &[&str] = &[
@@ -1979,7 +2022,15 @@ fn cmd_arm64_shell_smoke(_args: &[String]) {
         // this test covers (a booted machine) rather than hiding the bug, and the fact
         // that every step passes once boot is complete is itself the evidence that the
         // corruption is confined to that window.
-        Some("net server spawned (DHCP)"),
+        //
+        // **8.10 changed this from `boot_net`'s "net server spawned (DHCP)" to a sentinel
+        // `boot_userspace` prints when it returns.** Keying on the last *step* meant the
+        // gate moved whenever a sub-phase appended one: 8.10 added the api-server spawn
+        // after `boot_net`, and the gate quietly went back to firing mid-spawn. It was
+        // caught because `cat /docs/readme.txt` failed in a run that had passed minutes
+        // before — the documented corruption, reproduced by a one-line reordering of the
+        // boot path rather than by any change to the filesystem.
+        Some("Userspace bring-up complete."),
     );
 }
 
@@ -3476,6 +3527,94 @@ mod tests {
     /// back six tests counted in the aarch64 ratchet — four retired in 8.9, two waiting on
     /// 8.10 — and a crate quietly dropped from one list would not fail to build: the kernel
     /// would embed a blob for the other architecture, or a test would pass by never running
+    /// No test retired during Phase 8 may have been retired by *weakening* it.
+    ///
+    /// # The loophole this closes, and why the rule is narrower than the plan's
+    ///
+    /// The phase measured its own progress by `test_runner`'s `SKIPPED` list reaching
+    /// empty on aarch64. Any such measure can be gamed, and the plan said how: "a skip can
+    /// be retired by *weakening* the test — an early `return Ok(())` or a `#[cfg]` branch
+    /// inside the body", with a lint over `test_runner.rs` as the mechanical guard.
+    ///
+    /// **Implemented narrower than written, because the literal rule misfires.** Banning
+    /// `#[cfg]` outright in a ported test's body flags five tests, and four of them are
+    /// honest: `test_interrupts`, `test_page_tables`, `test_shared_memory` and (as of 8.10)
+    /// `test_syscall` each assert a property both architectures have through mechanisms
+    /// that genuinely differ — the per-arch arms *are* the work. The fifth, `test_audit`,
+    /// matches only inside a comment. A lint that flags correct code is a lint somebody
+    /// eventually deletes, or worse, one that pressures the next author to weaken a test to
+    /// keep it quiet.
+    ///
+    /// So this looks for the specific shape of the cheat rather than for `#[cfg]`: an
+    /// aarch64-gated arm whose body is `Ok(())`, `return Ok(())` or `{}` — a branch that
+    /// *skips* the work instead of doing it differently. Comments are stripped first, so a
+    /// `#[cfg]` discussed in prose cannot trip it.
+    ///
+    /// Zero hits across all 55 test bodies when 8.10 wrote it, which is the point: it is
+    /// committed while the suite is clean, so the first thing it ever reports is a
+    /// regression rather than a backlog.
+    #[test]
+    fn no_phase8_test_was_retired_by_weakening_it() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("kernel/src/test_runner.rs"),
+        )
+        .expect("read kernel/src/test_runner.rs");
+
+        // Strip line comments so prose about `#[cfg]` is not mistaken for one.
+        let stripped: String = src
+            .lines()
+            .map(|l| match l.find("//") {
+                Some(i) => &l[..i],
+                None => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Every `fn test_*() -> Result<(), &'static str>` body, delimited by the next
+        // closing brace at column 0 — the file's own formatting makes that unambiguous.
+        let mut offenders: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel) = stripped[cursor..].find("\nfn test_") {
+            let start = cursor + rel + 1;
+            let name_end = stripped[start..]
+                .find('(')
+                .map(|i| start + i)
+                .unwrap_or(stripped.len());
+            let name = stripped[start + 3..name_end].to_string();
+            let end = match stripped[start..].find("\n}\n") {
+                Some(i) => start + i,
+                None => stripped.len(),
+            };
+            let body = &stripped[start..end];
+            cursor = end;
+
+            for gate in ["#[cfg(target_arch = \"aarch64\")]", "#[cfg(not(target_arch = \"x86_64\"))]"] {
+                let mut from = 0usize;
+                while let Some(i) = body[from..].find(gate) {
+                    let after = body[from + i + gate.len()..].trim_start();
+                    let skips = after.starts_with("Ok(())")
+                        || after.starts_with("return Ok(())")
+                        || after.starts_with("{}")
+                        || after.trim_start_matches('{').trim_start().starts_with("Ok(())");
+                    if skips {
+                        offenders.push(name.clone());
+                    }
+                    from = from + i + gate.len();
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "these tests have an aarch64-gated branch that skips the test's work rather \
+             than doing it differently, which retires a skip without earning it: {:?}",
+            offenders
+        );
+    }
+
     /// its payload. Asserting list *equality* rather than membership is the point.
     #[test]
     fn both_arches_stage_the_same_smoke_elfs() {
