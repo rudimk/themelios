@@ -122,6 +122,22 @@ impl ExceptionFrame {
         self.x[4]
     }
 
+    /// Argument 5 under the **native ThemeliOS ABI** (`x5`).
+    ///
+    /// Identical to [`arg5`](Self::arg5) here, for the same reason
+    /// [`arg_native4`](Self::arg_native4) is identical to `arg4`: this architecture carries
+    /// slots 0-5 in `x0`-`x5` under every ABI, so the distinction does not arise. On x86_64
+    /// native slot 5 is `r8` while Linux slot 5 is `r9`.
+    ///
+    /// Added in 8.10 with its first consumer, `mgmt::syscall`, and not before — see the
+    /// x86 counterpart for why an accessor no test can distinguish is worse than no
+    /// accessor. The consumer reads the mgmt ABI's **output pointer** through this slot and
+    /// its **capacity** through slot 4; `test_api_server` exercises both.
+    #[inline]
+    pub fn arg_native5(&self) -> u64 {
+        self.x[5]
+    }
+
     /// Set the value userspace receives back (`x0`).
     #[inline]
     pub fn set_ret(&mut self, value: u64) {
@@ -281,39 +297,21 @@ pub mod nr {
 /// two apart.
 pub const ENOSYS: u64 = u64::MAX - 37;
 
-/// A native ABI number this dispatcher still answers with [`ENOSYS`], for the EL0 IPC
-/// self-test's unimplemented-number probe (`el0_ipc`'s `nr_unimpl`).
-///
-/// **It must name one of the numbers in `dispatch_native`'s `ENOSYS` arm**, and it lives
-/// here, beside that list, rather than in the test — because the two have to change
-/// together and the list is what moves. 8.6 is the demonstration: the probe was
-/// hard-coded to `SYS_OPEN`, 8.6 implemented `SYS_OPEN`, and the self-test went red with
-/// `accumulator … xor 0x800000000000007d` — the bit-63 error return of a real `vfs_open`
-/// failure replacing `ENOSYS` in the rolling hash.
-///
-/// That red was **correct and useful**: a probe asserting "this number is unimplemented"
-/// *should* fail the moment it stops being true, and the diagnosis took one grep because
-/// the accumulator names which slot moved. The cost is that the fix lived two files away
-/// from the change that caused it. Pointing it at the list's own module means the next
-/// sub-phase to empty part of that arm — 8.7 for the sockets, 8.10 for `SYS_MGMT` — edits
-/// this constant while it is looking at the list, rather than discovering it from a hash
-/// mismatch in an unrelated self-test.
-///
-/// When the arm is finally empty, this cannot be satisfied and the probe should be
-/// deleted rather than pointed at something implemented: by then there is no
-/// unimplemented number left to probe for, which is the point of the exercise.
-///
-/// **8.7 moved it once, and the arrangement worked as designed.** It pointed at
-/// `SYS_SOCKET`, which 8.7 implemented; because the constant sits beside the list, the
-/// one-line edit happened while wiring the socket arm, rather than as a hash mismatch in
-/// `el0_ipc` discovered afterwards. That is the entire difference from 8.6, where the
-/// probe was hard-coded two files away and the self-test went red.
-///
-/// It now names `SYS_MGMT`, **the last number in that arm**. So 8.10 is the sub-phase that
-/// deletes this constant and `el0_ipc`'s `nr_unimpl` probe along with it: there will be no
-/// unimplemented native number left to point at, and pointing it at an implemented one
-/// would turn a real check into a tautology.
-pub const ENOSYS_PROBE_NR: u64 = crate::arch::syscall::abi::SYS_MGMT;
+// `ENOSYS_PROBE_NR` was removed in 8.10, and its own docs are why.
+//
+// It named a native ABI number this dispatcher still answered with `ENOSYS`, so the EL0
+// IPC self-test could fold a known-unimplemented call into its rolling hash. It had to
+// name a number in `dispatch_native`'s explicit `ENOSYS` arm, and it lived here beside
+// that list because the two changed together: 8.6 emptied the six filesystem numbers out
+// of it (and the probe went correctly red), 8.7 took ten socket numbers, and 8.10 took
+// the last one, `SYS_MGMT`.
+//
+// With the arm empty there is nothing left to point it at, which the constant anticipated:
+// *"the probe should be deleted rather than pointed at something implemented: by then
+// there is no unimplemented number left to probe for, which is the point of the
+// exercise."* So it is deleted, and `el0_ipc`'s expected accumulator folds one value
+// fewer. **Every number in the native ABI is serviced on both architectures.**
+
 
 /// A user pointer could not be accessed — [`super::uaccess`] rejected the range.
 ///
@@ -506,19 +504,21 @@ fn dispatch_native(frame: &mut SyscallFrame, nr: u64, a: [u64; 6]) -> bool {
         | abi::SYS_TCP_SEND
         | abi::SYS_TCP_RECV => blocking(|| crate::net::syscall::dispatch(frame)),
 
-        // The management ABI. Still unimplemented here — `mod mgmt` is x86-gated until
-        // 8.10 — and still named explicitly rather than left to the `_ => false` below,
-        // which would reach the same value by accident through the EL0 test range's
-        // `_ => ENOSYS`. Deleting a number from this arm is how it becomes implemented,
-        // and a list is something you can read to see what is missing.
+        // The management ABI, implemented here as of 8.10 — **and with it the explicit
+        // `ENOSYS` list this arm was the last entry of is gone.** That list existed so
+        // that "what is not implemented yet" was something a reader could grep, and
+        // deleting a number from it was how a call became implemented; 8.6 took the six
+        // filesystem numbers, 8.7 took ten socket numbers, and this is the last one.
         //
-        // **`ENOSYS_PROBE_NR` must name a number in this arm**; it is the last one left,
-        // so 8.10 retires the probe rather than re-pointing it. See its declaration.
-        abi::SYS_MGMT => frame.set_ret(ENOSYS),
+        // `crate::mgmt::syscall::dispatch` is the same function x86 calls — it moved out
+        // of `arch::x86_64::syscall` in this sub-phase, where it named `frame.rdi`/`rsi`/
+        // `rdx`/`r10`/`r8`/`r9`, and reads the frame's positional accessors instead.
+        //
+        // Unmasked for the same reason as the filesystem and socket arms: the `listen`
+        // verb blocks on the ring-3 net server, and a task that blocks with `DAIF.I` set
+        // is never woken to be scheduled again.
+        abi::SYS_MGMT => blocking(|| crate::mgmt::syscall::dispatch(frame)),
 
-        // `ENOSYS_PROBE_NR` must name one of the numbers in the arm directly above; see
-        // its declaration for why it lives next to this list rather than in the test that
-        // uses it.
         _ => return false,
     }
     true

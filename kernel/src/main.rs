@@ -214,7 +214,6 @@ mod oci;
 
 /// Container runtime (Phase 5.5): unpack an image, assemble its rootfs, and launch
 /// its entrypoint as a capability-isolated Linux process.
-#[cfg(target_arch = "x86_64")]
 mod container;
 
 /// Minimal HTTP/1.1 primitives (Phase 6.0): shared byte-scanning helpers plus an
@@ -230,7 +229,6 @@ mod http;
 /// `CapType::Management` sentinel and audited. The syscall/IPC wrappers and the
 /// sentinel-cap grant land in Phase 6.4.
 #[allow(dead_code)] // driven by the api-server (6.4/6.5); tested directly in 6.3
-#[cfg(target_arch = "x86_64")]
 mod mgmt;
 
 // ----- Kernel entry point -----
@@ -637,11 +635,11 @@ fn boot_userspace() {
     // sentinel cap, serving the Docker Engine API on the default port. It listens via the
     // management ABI once the net server is up, retrying while that comes up.
     //
-    // x86-only because `mod mgmt` and `mod container` are, until 8.10 — which is the
-    // sub-phase that deletes this `cfg` and thereby gets the aarch64 side for free, this
-    // function being shared. Not exercised by CI (the test path runs `test_api_server`
-    // instead); the binary, grant, listen and serve are all covered there.
-    #[cfg(target_arch = "x86_64")]
+    // Arch-neutral as of 8.10, which un-gated `mod mgmt` and `mod container` — and the
+    // aarch64 side came for free, exactly as 8.7 predicted when it extracted this
+    // function: one `cfg` deleted, no new code. Still not exercised by CI on either arch
+    // (the test path runs `test_api_server` instead, and no amd64 shell smoke exists); the
+    // binary, the grant, the listen and the serve are all covered there.
     {
         let api_ep = ipc::create_endpoint("api-server");
         process::server::spawn_server(process::server::ServerConfig {

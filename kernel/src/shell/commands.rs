@@ -69,21 +69,14 @@ pub fn cmd_help(_args: &str) {
     println!("  udpsend <ip> <port> <msg> — send a UDP datagram");
     println!("  tcpconnect <ip> <port> — open a TCP connection and exchange a line");
 
-    #[cfg(target_arch = "x86_64")]
-    {
-        println!("  run [image]      — create + launch a container (default: demo)");
-        println!("  ps               — list containers and their state");
-        println!("  logs <id>        — print a container's captured stdout/stderr");
-        println!("  stop <pid>       — force-terminate a running container");
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        println!();
-        println!("  (filesystem, network and container commands are x86_64-only for");
-        println!("   now — those subsystems ride on VirtIO-PCI and are deferred on");
-        println!("   aarch64. Userspace servers and the process table are live here.)");
-    }
+    // The container commands joined this list in 8.10, the last sub-phase of the aarch64
+    // port: `mod container` and `mod mgmt` un-gated and the api-server runs at EL0 on both
+    // architectures. With them, `cmd_help` prints the same 28 commands everywhere and the
+    // shell has no architecture-conditional text at all.
+    println!("  run [image]      — create + launch a container (default: demo)");
+    println!("  ps               — list containers and their state");
+    println!("  logs <id>        — print a container's captured stdout/stderr");
+    println!("  stop <pid>       — force-terminate a running container");
 }
 
 /// Print memory statistics: frame allocator and heap usage.
@@ -182,8 +175,6 @@ pub fn cmd_kill(args: &str) {
 
 /// Print a container's captured stdout/stderr (`docker logs`, Phase 6.2). Works on
 /// exited containers too (the log outlives the process, until the row is removed).
-/// x86_64 only — the subsystem behind this command is deferred on aarch64.
-#[cfg(target_arch = "x86_64")]
 pub fn cmd_logs(args: &str) {
     let id = args.trim();
     if id.is_empty() {
@@ -207,8 +198,6 @@ pub fn cmd_logs(args: &str) {
 /// which operates on **task** IDs: `stop` takes a **process** ID and only tears
 /// down actual containers (`container::terminate` refuses kernel services), so it
 /// can't be used to nuke the block/ext2/net servers.
-/// x86_64 only — the subsystem behind this command is deferred on aarch64.
-#[cfg(target_arch = "x86_64")]
 pub fn cmd_stop(args: &str) {
     let args = args.trim();
     if args.is_empty() {
@@ -1160,8 +1149,6 @@ fn now_ms() -> u64 {
 /// capability-isolated Linux container, waits for it to exit, and prints the exit
 /// code. State transitions Created → Running → Exited are recorded in the registry
 /// (`ps` shows them). Live registry pull for arbitrary images is deferred.
-/// x86_64 only — the subsystem behind this command is deferred on aarch64.
-#[cfg(target_arch = "x86_64")]
 pub fn cmd_run(args: &str) {
     use crate::container::registry::{self, ContainerState};
     let image = {
@@ -1207,8 +1194,6 @@ pub fn cmd_run(args: &str) {
 /// `ps` — list containers and their metadata (Docker-style, Phase 6.1). Shows all
 /// containers including exited ones (like `docker ps -a`), since a metadata row
 /// survives its process until removed.
-/// x86_64 only — the subsystem behind this command is deferred on aarch64.
-#[cfg(target_arch = "x86_64")]
 pub fn cmd_ps(_args: &str) {
     let list = crate::container::registry::list();
     if list.is_empty() {

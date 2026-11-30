@@ -91,13 +91,9 @@ fn shell_entry() {
             "ping" => commands::cmd_ping(args),
             "udpsend" => commands::cmd_udpsend(args),
             "tcpconnect" => commands::cmd_tcpconnect(args),
-            #[cfg(target_arch = "x86_64")]
             "run" => commands::cmd_run(args),
-            #[cfg(target_arch = "x86_64")]
             "ps" => commands::cmd_ps(args),
-            #[cfg(target_arch = "x86_64")]
             "logs" => commands::cmd_logs(args),
-            #[cfg(target_arch = "x86_64")]
             "stop" => commands::cmd_stop(args),
             _ => {
                 println!("Unknown command: '{}'. Type 'help' for available commands.", cmd);
@@ -184,9 +180,22 @@ pub fn init() {
     let shell_id = sched::spawn("shell", shell_entry);
     input::set_shell_task_id(shell_id);
 
-    // Assign the shell task to the kernel process (PID 0). x86_64 only: aarch64 has
-    // process *identity* but no process table to register with — see `main.rs`.
-    #[cfg(target_arch = "x86_64")]
+    // Assign the shell task to the kernel process (PID 0).
+    //
+    // **Un-gated in 8.10, and it was a plain inconsistency rather than a port.** The gate
+    // read "x86_64 only: aarch64 has process *identity* but no process table to register
+    // with", which 8.5d made false when it un-gated `mod process` — and the aarch64 boot
+    // path has called `assign_task_to_kernel(0)` and `(1)` for the bootstrap and idle
+    // tasks ever since (`arch::aarch64::boot`), so the table was there and only the shell
+    // was missing from it. `procs` therefore listed one fewer task under PID 0 on aarch64
+    // than on amd64, silently, for five sub-phases.
+    //
+    // Worth recording because of what it cost the plan: this is the third of the three
+    // `#[cfg]` sites in this function that 8.10's acceptance criterion names as
+    // "legitimately architecture-specific" and exempts from the parity gate. It was not
+    // architecture-specific at all. The two that remain genuinely are — the UART's
+    // receive-interrupt enable and the interrupt-controller unmask, which are the same two
+    // steps spelled differently by each architecture.
     crate::process::assign_task_to_kernel(shell_id);
 
     println!("Shell initialized (task {}, serial input interrupt enabled)", shell_id);

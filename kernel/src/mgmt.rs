@@ -49,6 +49,16 @@
 //! `accept` on it through the ordinary socket ABI (`sys_accept`) — there is no
 //! separate management `accept`.
 
+/// The `SYS_MGMT` syscall dispatcher — the register-to-argument shim that both
+/// architectures' native dispatchers call (Phase 8.10).
+///
+/// Separate from this module's verb implementations on purpose: everything below is
+/// capability-checked and audited policy, while `syscall` is the ABI boundary. It lived in
+/// `arch::x86_64::syscall` until 8.10 and named x86 registers, which is the third instance
+/// of that move (`fs::syscall` 8.6, `net::syscall` 8.7).
+pub mod syscall;
+
+
 extern crate alloc;
 
 use alloc::string::String;

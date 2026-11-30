@@ -237,47 +237,13 @@ pub const SYS_TCP_RECV: u64 = 25;
 /// checked inside `mgmt` against the caller's `Management` cap and audited there.
 pub const SYS_MGMT: u64 = 26;
 
-/// `SYS_MGMT` verb selector (RDI): open an inbound-TCP listener. RSI = the caller's
-/// `Management` cap handle, RDX = TCP port. Returns a freshly minted listener
-/// `Socket` cap handle (accept it with `SYS_ACCEPT`), or a high-bit `MgmtError`.
-pub const MGMT_OP_LISTEN: u64 = 1;
-
-/// `SYS_MGMT` **read verbs** (Phase 6.5): each returns an owned JSON document copied
-/// into a caller-provided output buffer. Shared register ABI: RSI = `Management` cap
-/// handle, RDX = input ptr, R10 = input len (the container id/name for `INSPECT`;
-/// unused for `LIST`/`NODE_INFO`), R8 = output ptr, R9 = output capacity. The return
-/// is the number of JSON bytes written (bit 63 clear), or a high-bit-set `MgmtError`
-/// — `BufferTooSmall` if the document exceeds R9. The write verbs (create/start/stop/
-/// logs) share this ABI and are defined just below.
-pub const MGMT_OP_LIST: u64 = 2;
-pub const MGMT_OP_INSPECT: u64 = 3;
-pub const MGMT_OP_NODE_INFO: u64 = 4;
-
-/// `SYS_MGMT` **write verbs** (Phase 6.5b): the mutating container lifecycle ops.
-/// Same register ABI as the read verbs. Inputs (RDX/R10): `CREATE` takes
-/// `"image\0name"` (NUL-separated; empty name → auto-generate); `START`/`STOP`/`LOGS`
-/// take the container id/name. Outputs (R8/R9): `CREATE` writes `{"Id":…}` JSON,
-/// `LOGS` writes raw log bytes (bounded), `START`/`STOP` write nothing (0 bytes = the
-/// Docker 204 success). Return = bytes written (bit 63 clear) or a high-bit
-/// `MgmtError`. **These selectors are a distinct namespace from the audit `OP_*` in
-/// `mgmt.rs`** — do not conflate them.
-pub const MGMT_OP_CREATE: u64 = 5;
-pub const MGMT_OP_START: u64 = 6;
-pub const MGMT_OP_STOP: u64 = 7;
-pub const MGMT_OP_LOGS: u64 = 8;
-
-/// `SYS_MGMT` verb selector (RDI): record a bearer-token **auth rejection** (Phase
-/// 6.6). RSI = the caller's `Management` cap handle; no other args. The api-server
-/// calls this when it turns away an unauthenticated / wrong-token request, so a
-/// failed auth attempt is audited on the same ABI as a successful op. Returns 0 on
-/// success (bit 63 clear) or a high-bit `MgmtError` (`PermissionDenied` if the caller
-/// lacks the cap).
-pub const MGMT_OP_AUDIT_DENY: u64 = 9;
-
-/// Hard cap on the bytes `MGMT_OP_LOGS` returns, regardless of the caller's output
-/// capacity — bounds the `logs` allocation so a huge captured log can't be forced
-/// into one copy. The effective tail is `min(out_capacity, MGMT_LOGS_MAX)`.
-pub const MGMT_LOGS_MAX: usize = 16 * 1024;
+// The nine `MGMT_OP_*` verb selectors and `MGMT_LOGS_MAX` moved to
+// `arch/syscall_abi.rs` in Phase 8.10, which is the file `libthemelios` already includes.
+// They had been declared here *and* re-declared in `libthemelios`, kept in step by hand;
+// see the ABI list for what a drifted verb selector does. The register ABI those doc
+// comments described in x86 terms — "RSI = cap handle, RDX = input ptr, R10 = input len,
+// R8 = output ptr, R9 = output capacity" — is now stated positionally, once, in
+// `mgmt::syscall`, which both architectures call.
 
 /// SYS_TEST_COMPLETE: internal test syscall. The test shellcode calls this
 /// after SYS_NULL to report the result back to the kernel test runner.
@@ -439,15 +405,37 @@ impl SyscallFrame {
     /// *indistinguishable* from `arg4` — identical register — and 8.4's review found six
     /// accessors here that were inert precisely because nothing called them.
     ///
-    /// **There is no `arg_native5` yet, on purpose.** Nothing reads native slot 5 through
-    /// the positional API today: `SYS_SEND`/`SYS_CALL` take their badge from it but are
-    /// handled per-arch by register name, and `SYS_MGMT` — which passes an out-pointer
-    /// there — is x86-only until 8.10. Adding it now would add an accessor no test can
-    /// distinguish from `arg5` on either architecture, which is the inert-accessor
-    /// mistake with extra steps. 8.10 adds it, with `SYS_MGMT` to exercise it.
+    /// `arg_native5` now exists beside this, and 8.10 added it exactly as planned: with a
+    /// live consumer. See [`arg_native5`](Self::arg_native5).
     #[inline]
     pub fn arg_native4(&self) -> u64 {
         self.r9
+    }
+
+    /// Argument 5 under the **native ThemeliOS ABI** (`r8`) — *not* [`arg5`](Self::arg5).
+    ///
+    /// The other half of the crossing [`arg_native4`](Self::arg_native4) documents: native
+    /// slot 5 is `r8`, while the Linux slot 5 that [`arg5`](Self::arg5) implements is `r9`.
+    ///
+    /// **Added in 8.10, and deliberately not before.** `arg_native4`'s docs said so in as
+    /// many words — nothing read native slot 5 through the positional API, so adding the
+    /// accessor would have been "an accessor no test can distinguish from `arg5` on either
+    /// architecture, which is the inert-accessor mistake with extra steps". The consumer
+    /// arrived with `SYS_MGMT`: `libthemelios`' three mgmt wrappers all pass
+    /// `[op, cap, in_ptr, in_len, out_len, out_ptr]`, so **the output pointer is slot 5
+    /// and the output capacity is slot 4**.
+    ///
+    /// Get the two confused and `mgmt::syscall` writes a JSON document to the *capacity*
+    /// reinterpreted as an address — a wild kernel write into ring 3, on amd64 only, since
+    /// on aarch64 both ABIs use `x0`-`x5` and this accessor is indistinguishable from
+    /// `arg5`. Precisely the shape of 8.7's `SYS_SENDTO`-to-port-0 bug, one register over.
+    ///
+    /// Covered by `test_api_server` on both architectures: every read verb it drives
+    /// returns its byte count through this pointer, so a wrong register fails the test
+    /// rather than corrupting quietly.
+    #[inline]
+    pub fn arg_native5(&self) -> u64 {
+        self.r8
     }
 
     /// Set the value userspace receives back.
@@ -811,7 +799,7 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             // path. Only a native process reaches here — Linux-personality tasks
             // short-circuit above, so a container can never invoke the mgmt ABI.
             cpu::sti();
-            dispatch_mgmt_syscall(frame);
+            crate::mgmt::syscall::dispatch(frame);
         }
         SYS_TEST_COMPLETE => {
             // Internal test syscall: store the test result and kill the task.
@@ -928,133 +916,6 @@ fn unpack_ipv4_arg(w: u64) -> [u8; 4] {
 /// fail-closed property). `MGMT_OP_LISTEN` landed in 6.4; the read verbs
 /// (list/inspect/node_info) in 6.5; and the write verbs (create/start/stop/logs)
 /// in 6.5b — the full set the ring-3 api-server drives.
-fn dispatch_mgmt_syscall(frame: &mut SyscallFrame) {
-    use crate::cap::CapHandle;
-    use crate::mgmt::MgmtError;
-    let pid = crate::sched::current_process_id();
-    let bad_op = MgmtError::InvalidArgument.as_syscall_ret();
-    let mgmt_handle = CapHandle::from_raw(frame.rsi as u32);
-
-    // Copy a read verb's JSON result into the caller's output buffer (R8 = ptr,
-    // R9 = capacity), returning the byte count or a high-bit `MgmtError`. The
-    // length is checked against the capacity BEFORE `copy_to_user`, so an
-    // over-length response fails closed as `BufferTooSmall` (never truncates).
-    fn emit(frame: &mut SyscallFrame, result: Result<alloc::vec::Vec<u8>, MgmtError>) {
-        frame.rax = match result {
-            Ok(json) => {
-                let out_ptr = frame.r8;
-                let out_cap = frame.r9 as usize;
-                if json.len() > out_cap {
-                    MgmtError::BufferTooSmall.as_syscall_ret()
-                } else if copy_to_user(out_ptr, &json) {
-                    json.len() as u64
-                } else {
-                    MgmtError::InvalidArgument.as_syscall_ret()
-                }
-            }
-            Err(e) => e.as_syscall_ret(),
-        };
-    }
-
-    match frame.rdi {
-        MGMT_OP_LISTEN => {
-            // RSI = Management cap handle, RDX = TCP port.
-            let port = frame.rdx as u16;
-            match crate::mgmt::listen(pid, mgmt_handle, port) {
-                // Success: the freshly minted listener Socket cap handle (bit 63
-                // clear). The caller accepts on it via SYS_ACCEPT.
-                Ok(listener) => frame.rax = listener as u64,
-                Err(e) => frame.rax = e.as_syscall_ret(),
-            }
-        }
-        MGMT_OP_LIST => {
-            // No input; JSON array of container summaries into R8[..R9].
-            emit(frame, crate::mgmt::list(pid, mgmt_handle));
-        }
-        MGMT_OP_NODE_INFO => {
-            // No input; node-info JSON object into R8[..R9].
-            emit(frame, crate::mgmt::node_info(pid, mgmt_handle));
-        }
-        MGMT_OP_INSPECT => {
-            // RDX = id/name ptr, R10 = id/name len; JSON detail object into R8[..R9].
-            let id = match copy_from_user(frame.rdx, frame.r10 as usize) {
-                Some(bytes) => bytes,
-                None => {
-                    frame.rax = bad_op;
-                    return;
-                }
-            };
-            match core::str::from_utf8(&id) {
-                Ok(id) => emit(frame, crate::mgmt::inspect(pid, mgmt_handle, id)),
-                Err(_) => frame.rax = bad_op,
-            }
-        }
-        MGMT_OP_CREATE => {
-            // RDX/R10 = "image\0name" (NUL-separated). Splits on the first NUL; no NUL
-            // → empty name (auto-generated); leading NUL → empty image → the mgmt
-            // layer rejects it (InvalidArgument). Output: {"Id":…} JSON.
-            let input = match copy_from_user(frame.rdx, frame.r10 as usize) {
-                Some(bytes) => bytes,
-                None => {
-                    frame.rax = bad_op;
-                    return;
-                }
-            };
-            let (image_b, name_b) = match input.iter().position(|&b| b == 0) {
-                Some(nul) => (&input[..nul], &input[nul + 1..]),
-                None => (&input[..], &input[..0]),
-            };
-            match (core::str::from_utf8(image_b), core::str::from_utf8(name_b)) {
-                (Ok(image), Ok(name)) => {
-                    emit(frame, crate::mgmt::create(pid, mgmt_handle, image, name))
-                }
-                _ => frame.rax = bad_op,
-            }
-        }
-        MGMT_OP_START | MGMT_OP_STOP => {
-            // RDX/R10 = id/name. Success writes 0 bytes (Docker 204).
-            let id = match copy_from_user(frame.rdx, frame.r10 as usize) {
-                Some(bytes) => bytes,
-                None => {
-                    frame.rax = bad_op;
-                    return;
-                }
-            };
-            match core::str::from_utf8(&id) {
-                Ok(id) if frame.rdi == MGMT_OP_START => {
-                    emit(frame, crate::mgmt::start(pid, mgmt_handle, id))
-                }
-                Ok(id) => emit(frame, crate::mgmt::stop(pid, mgmt_handle, id)),
-                Err(_) => frame.rax = bad_op,
-            }
-        }
-        MGMT_OP_LOGS => {
-            // RDX/R10 = id/name; raw log bytes into R8[..R9]. The tail is capped at
-            // min(out_capacity, MGMT_LOGS_MAX) so the result always fits the buffer
-            // (BufferTooSmall is structurally impossible) and the copy is bounded.
-            let id = match copy_from_user(frame.rdx, frame.r10 as usize) {
-                Some(bytes) => bytes,
-                None => {
-                    frame.rax = bad_op;
-                    return;
-                }
-            };
-            let tail = (frame.r9 as usize).min(MGMT_LOGS_MAX);
-            match core::str::from_utf8(&id) {
-                Ok(id) => emit(frame, crate::mgmt::logs(pid, mgmt_handle, id, Some(tail))),
-                Err(_) => frame.rax = bad_op,
-            }
-        }
-        MGMT_OP_AUDIT_DENY => {
-            // No input; records an auth-rejection audit entry. Success writes 0.
-            frame.rax = match crate::mgmt::audit_deny(pid, mgmt_handle) {
-                Ok(()) => 0,
-                Err(e) => e.as_syscall_ret(),
-            };
-        }
-        _ => frame.rax = bad_op,
-    }
-}
 
 // --- Initialization ---
 

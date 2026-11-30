@@ -101,7 +101,6 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_net_icmp_echo",    func: test_net_icmp_echo },
     // Runs before the other persistent net-server tests so it is the sole NIC
     // drainer (no inbound-frame competition) for the host-driven TCP handshake.
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_api_server",       func: test_api_server },
     TestCase { name: "test_dhcp",             func: test_dhcp },
     TestCase { name: "test_socket_capability", func: test_socket_capability },
@@ -117,22 +116,16 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_linux_fs",         func: test_linux_fs },
     TestCase { name: "test_linux_threads",    func: test_linux_threads },
     TestCase { name: "test_oci_unpack",       func: test_oci_unpack },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_container_run",    func: test_container_run },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_container_isolation", func: test_container_isolation },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_container_confinement", func: test_container_confinement },
     TestCase { name: "test_sha256",           func: test_sha256 },
     TestCase { name: "test_registry_pull",    func: test_registry_pull },
     TestCase { name: "test_registry_hardening", func: test_registry_hardening },
     TestCase { name: "test_http_request",      func: test_http_request },
     TestCase { name: "test_json_serialize",    func: test_json_serialize },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_container_registry", func: test_container_registry },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_container_logs",    func: test_container_logs },
-    #[cfg(target_arch = "x86_64")]
     TestCase { name: "test_management_capability", func: test_management_capability },
 ];
 
@@ -210,76 +203,17 @@ static SKIPPED: &[SkippedTest] = &[
     // `warning: function 'elf_trampoline' is never used` on one architecture and not the
     // other, which is the rule: here, a function dead on one arch and live on the other is
     // a port not yet attempted, not one that succeeded.
-    // **Reason corrected in 8.6, and this is the group the correction matters most for.**
-    // The old reason named two prerequisites, "ring-3 and the storage stack", and aarch64
-    // now has both — ring 3 since 8.5, the storage stack as of this sub-phase. A reason
-    // that lists only satisfied prerequisites reads as "this is ready to un-gate", and it
-    // is not.
+    // **All seven container and management skips retired in 8.10 — the parity gate.**
     //
-    // **Reasons corrected again in 8.9, and this is the rule firing on itself.** The text
-    // above was written in 8.6 to warn that a reason listing only *satisfied*
-    // prerequisites reads as "ready to un-gate" — and then these five reasons said "mod
-    // container is x86-gated **on the Linux personality**" for three sub-phases, until 8.9
-    // delivered that personality and made the second half of the sentence false. Re-read
-    // the survivors whenever one is retired; that includes the comment doing the warning.
+    // `mod container` and `mod mgmt` un-gated with zero code changes, as `mod fs` did in
+    // 8.6 and `net::socket` in 8.7. The dependency that ordered them last in the phase —
+    // a container's whole job is to execute an unmodified Linux binary, so `mod container`
+    // could not un-gate before `mod linux` did — was satisfied by 8.9.
     //
-    // What remains is simpler and is the whole of it: `mod container` and `mod mgmt` are
-    // `#[cfg]`'d to x86_64 in `main.rs` and nothing has un-gated them. The dependency that
-    // *ordered* them last in the phase — a container's whole job is to execute an
-    // unmodified Linux binary, so `mod container` could not un-gate before `mod linux`
-    // did — is satisfied as of 8.9. 8.10 is now unblocked rather than waiting.
-    //
-    // Two things 8.9 leaves for it to notice, both recorded where they bite rather than
-    // only here. `linux::syscall::console_write` has an aarch64 arm that reaches serial
-    // without a container capture buffer, which is what `test_container_logs` asserts on;
-    // un-gating `mod container` deletes that split. And `linux::exec_elf` is dead code on
-    // aarch64 today because `mod container` is its only caller — per
-    // `linux::elf_trampoline`'s docs, a function dead on one arch and live on the other is
-    // a port not yet attempted, so do not read its silence as working.
-    //
-    // `test_container_registry` is listed here but is the odd one out, and worth knowing
-    // about before 8.10: `test_registry_pull` covers the same registry/image path and was
-    // retired in 8.5d by changing one constant, because it was x86-gated only for its mock
-    // payload's architecture and never executed the payload at all. Check this one for the
-    // same shape before assuming it needs the runtime.
-    SkippedTest {
-        name: "test_container_run",
-        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
-              personality it waited on landed in 8.9",
-    },
-    SkippedTest {
-        name: "test_container_isolation",
-        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
-              personality it waited on landed in 8.9",
-    },
-    SkippedTest {
-        name: "test_container_confinement",
-        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
-              personality it waited on landed in 8.9",
-    },
-    SkippedTest {
-        name: "test_container_registry",
-        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
-              personality it waited on landed in 8.9",
-    },
-    SkippedTest {
-        name: "test_container_logs",
-        why: "mod container is #[cfg]'d to x86_64 in main.rs (8.10); the Linux \
-              personality it waited on landed in 8.9",
-    },
-    // Moved out of the networking group in 8.7. 8.6 filed this under `net::socket`, which
-    // is wrong: the test drives the ring-3 **api-server**, so it needs `mod container`
-    // (it reads `container::registry` for the state it asserts) and `mod mgmt` (the
-    // server holds the `Management` sentinel cap). Networking is a prerequisite it
-    // already has — `test_net_service` passes here — not its blocker.
-    //
-    // This is the mistake the group comments above warn about, made by the sub-phase that
-    // wrote the warning: eight net skips were corrected at once and this one was swept in
-    // with the other seven on the strength of having "server" in the name. The plan's
-    // ratchet had it right all along, assigning 7 to 8.7 and 7 to 8.10; reconciling the
-    // reasons against that table is what caught it.
-    SkippedTest { name: "test_api_server", why: "drives the api-server: needs mod container + mod mgmt (8.10)" },
-    SkippedTest { name: "test_management_capability", why: "mod mgmt is x86-gated; the SYS_MGMT ABI lands with 8.10" },
+    // What remains below is the two entries that **cannot** be retired by porting, and
+    // they are the whole of this list now. Both are settled here rather than left for the
+    // gate to discover, because "SKIPPED is empty" was the plan's definition of parity and
+    // these two were always going to be the last thing standing between it and the truth.
 ];
 
 /// x86_64 runs everything, so nothing is skipped.
@@ -4411,7 +4345,12 @@ fn test_oci_unpack() -> Result<(), &'static str> {
 
 /// Bring up an ext2 server on the ext2 disk and register it as a VFS mount,
 /// returning the mount id. Shared by the FS/container tests.
-#[cfg(target_arch = "x86_64")]
+///
+/// Arch-neutral as of 8.10. It was x86-gated because its only callers were the five
+/// container tests, and that is the whole of the port: the body spawns an `ext2-server`
+/// at ring 3 and registers a mount, both of which aarch64 has had since 8.5d and 8.6
+/// respectively — `test_ext2_read` and friends have been driving the same code from their
+/// own open-coded copies of this sequence since then.
 fn bring_up_ext2_mount(block_name: &'static str, ep_name: &'static str) -> Result<u64, &'static str> {
     use alloc::boxed::Box;
     use crate::drivers::block::BlockDevice;
@@ -4468,7 +4407,6 @@ fn bring_up_ext2_mount(block_name: &'static str, ep_name: &'static str) -> Resul
 /// run as a Linux process rooted at that rootfs**. The `linux-smoke` probe serves
 /// as the entrypoint (it self-checks the Linux syscall surface and reports to a
 /// result page), so a green run also proves syscalls work inside the container.
-#[cfg(target_arch = "x86_64")]
 fn test_container_run() -> Result<(), &'static str> {
     use crate::container;
     use crate::mm::addr::VirtAddr;
@@ -4547,7 +4485,6 @@ fn test_container_run() -> Result<(), &'static str> {
 ///      holds no `SOCKET_FACTORY` capability.
 /// The probe reports code 0 only if *all four* hold; any failure carries a
 /// distinct code (see the probe's module doc). We assert code 0.
-#[cfg(target_arch = "x86_64")]
 fn test_container_isolation() -> Result<(), &'static str> {
     use crate::container;
     use crate::mm::addr::VirtAddr;
@@ -4623,7 +4560,6 @@ fn test_container_isolation() -> Result<(), &'static str> {
 ///     clobbered;
 ///   - **runtime confinement**: the `confine-smoke` probe reads its own `/only`
 ///     but cannot open `/host_secret` (directly or via `..` escape).
-#[cfg(target_arch = "x86_64")]
 fn test_container_confinement() -> Result<(), &'static str> {
     use crate::container;
     use crate::mm::addr::VirtAddr;
@@ -5061,7 +4997,6 @@ fn test_json_serialize() -> Result<(), &'static str> {
 /// Container metadata registry (Phase 6.1): create two containers, verify the
 /// table + id-prefix/name lookup + metadata, drive the state machine, run one
 /// end-to-end so a real exit updates its row, then remove a row.
-#[cfg(target_arch = "x86_64")]
 fn test_container_registry() -> Result<(), &'static str> {
     use crate::container::registry::{self, ContainerState};
     use crate::mm::addr::VirtAddr;
@@ -5173,7 +5108,6 @@ fn test_container_registry() -> Result<(), &'static str> {
 /// capture buffer back — proving output is captured per-container, **survives the
 /// process** (the pid is destroyed before the read), is **independent** across two
 /// containers, and is dropped on removal.
-#[cfg(target_arch = "x86_64")]
 fn test_container_logs() -> Result<(), &'static str> {
     use crate::container::registry;
     use crate::mm::addr::VirtAddr;
@@ -5276,7 +5210,6 @@ fn test_container_logs() -> Result<(), &'static str> {
 /// on state *before* touching the backing process. The positive create→start→run→
 /// exit lifecycle is covered end-to-end by `test_container_registry`; the positive
 /// `listen` (real inbound-TCP listener) is covered in Phase 6.4.
-#[cfg(target_arch = "x86_64")]
 fn test_management_capability() -> Result<(), &'static str> {
     use crate::cap::{CapHandle, CapRights, CapType, Capability};
     use crate::container::registry::{self, ContainerState};
@@ -5668,7 +5601,6 @@ fn test_tcp_client() -> Result<(), &'static str> {
 ///
 /// Registered before the other persistent net-server tests so it is the only
 /// interface draining the NIC when it runs.
-#[cfg(target_arch = "x86_64")]
 fn test_api_server() -> Result<(), &'static str> {
     use crate::container::registry;
     use crate::container::registry::ContainerState;

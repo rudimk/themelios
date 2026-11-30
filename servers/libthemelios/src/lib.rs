@@ -661,21 +661,18 @@ pub mod syscall {
     // --- TCP stream syscalls (Phase 4.6) ---
 
 
-    /// `SYS_MGMT` (the op-multiplexed container management ABI) and its verb
-    /// selectors. Only `listen` is wired in Phase 6.4; the rest arrive with the
-    /// ring-3 api-server (6.5).
-    const MGMT_OP_LISTEN: u64 = 1;
-    const MGMT_OP_LIST: u64 = 2;
-    const MGMT_OP_INSPECT: u64 = 3;
-    const MGMT_OP_NODE_INFO: u64 = 4;
-    // Write verbs (Phase 6.5b). These must match the kernel's MGMT_OP_* selectors
-    // in arch/x86_64/syscall.rs (kept in sync by hand, like the other proto tables).
-    const MGMT_OP_CREATE: u64 = 5;
-    const MGMT_OP_START: u64 = 6;
-    const MGMT_OP_STOP: u64 = 7;
-    const MGMT_OP_LOGS: u64 = 8;
-    // Auth-rejection audit verb (Phase 6.6).
-    const MGMT_OP_AUDIT_DENY: u64 = 9;
+    /// `SYS_MGMT`'s verb selectors, from the kernel's own ABI list (Phase 8.10).
+    ///
+    /// These were nine `const`s declared right here, under a comment that said they "must
+    /// match the kernel's MGMT_OP_* selectors in arch/x86_64/syscall.rs (kept in sync by
+    /// hand, like the other proto tables)". They did match. 8.10 moved them into
+    /// `arch/syscall_abi.rs`, which this crate already includes for the syscall numbers,
+    /// so there is now one list and nothing to keep in sync — see that file for what a
+    /// drifted verb selector does, which is not fail.
+    use super::abi::{
+        MGMT_OP_AUDIT_DENY, MGMT_OP_CREATE, MGMT_OP_INSPECT, MGMT_OP_LIST, MGMT_OP_LISTEN,
+        MGMT_OP_LOGS, MGMT_OP_NODE_INFO, MGMT_OP_START, MGMT_OP_STOP,
+    };
 
     /// Listen for inbound TCP connections on the bound socket `sock`. Returns 0,
     /// or a high-bit error.
