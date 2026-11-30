@@ -1047,6 +1047,22 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
         tcp_test_host_port()
     );
     cmd.args(virtio_net_args_mmio("net0", Some(&hostfwd)));
+
+    // **Host-side TCP peer, added in 8.10 — the `hostfwd` rule above is useless without
+    // it.** The amd64 path has called this since Phase 6; this path set up the forward and
+    // never spawned the peer, which was invisible while `test_api_server` was skipped here.
+    //
+    // `test_api_server`'s phase 3 is a live inbound smoke: the guest's api-server listens
+    // and *the host* must connect. With no peer the guest waits forever, and that is
+    // exactly how it failed — the suite reported no verdict for 1200 s with the last line
+    // `Spawned task 45 ("api-server")`, after phases 1 and 2 (routing, auth, JSON) had
+    // already passed on this architecture. A hang rather than a failure, because nothing
+    // in the guest can tell "the host has not connected yet" from "the host never will".
+    //
+    // CLAUDE.md recorded this as moving with the test: 8.7's Deliver list asked for the
+    // host-peer thread, and when `test_api_server` was reassigned from 8.7 to 8.10 the
+    // thread was named as moving with it. It did.
+    spawn_tcp_test_peer();
     cmd.args(["-display", "none"]);
     cmd.arg("-serial").arg(format!("file:{}", serial_log.display()));
 

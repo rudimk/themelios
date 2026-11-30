@@ -1074,3 +1074,87 @@ pub fn payload() -> &'static [u8] {
         core::slice::from_raw_parts(start, end as usize - start as usize)
     }
 }
+
+/// The aarch64 counterpart of x86's `test_syscall_round_trip`, for the suite's
+/// `test_syscall` entry (Phase 8.10).
+///
+/// # What this is, and what it deliberately is not
+///
+/// `test_syscall` was one of the entries Phase 8 marked "retired by reframing rather than
+/// porting", with the stated reason that "half the body verifies x86 MSRs with no aarch64
+/// analogue; the ring-3 half's counterpart is the boot-time el0 self-test, not a suite
+/// entry". Both halves of that are true, and neither makes the *test* x86-specific: the
+/// property it asserts is **the syscall entry mechanism is correctly configured and its
+/// dispatcher behaves**, which holds on any architecture that has syscalls. Only the
+/// registers differ.
+///
+/// So this asserts the same two things the x86 body's parts 1 and 2 assert, in this
+/// architecture's spelling:
+///
+/// * **Configuration.** `VBAR_EL1` holds the address of the vector table `exceptions::init`
+///   installed. This is `LSTAR` pointing at `syscall_entry` — "a trap goes where we said
+///   it goes" — and, like it, 2 KiB alignment is part of the contract, since `VBAR_EL1`
+///   ignores the low 11 bits and would otherwise silently use a different address.
+/// * **Dispatch.** A synthetic frame carrying `SYS_NULL` comes back 0, and one carrying a
+///   number in no table comes back [`ENOSYS`]. Called directly, as the x86 body calls
+///   `syscall_dispatch`, so the dispatcher's behaviour is checked without needing a task.
+///
+/// **It does not re-do the x86 body's part 3**, a real ring-3 round trip through mapped
+/// user pages and hand-written shellcode. That exists here and is stronger than the x86
+/// version — `el0_ipc` drops to EL0 and folds ten syscall returns into a rolling hash, and
+/// the EL0 soak runs two address spaces across 65536 syscalls — but both are boot
+/// self-tests, asserted by the CI arm64 smokes rather than by a suite entry. Re-entering
+/// EL0 from inside a suite test would duplicate that machinery wholesale to assert
+/// something already asserted twice on every boot. Stated plainly because this body is
+/// therefore *narrower* than its amd64 counterpart, and a reader comparing the two should
+/// know which part moved and where it went rather than infer equivalence from a green line.
+pub fn test_syscall_round_trip() -> Result<(), &'static str> {
+    use crate::arch::syscall::abi;
+
+    // --- Part 1: the trap goes where we installed it ---
+
+    let vbar: u64;
+    // SAFETY: reading a system register with no side effects at EL1.
+    unsafe {
+        core::arch::asm!("mrs {}, VBAR_EL1", out(reg) vbar, options(nomem, nostack));
+    }
+    if vbar != super::exceptions::vector_table_addr() {
+        return Err("VBAR_EL1 does not hold the installed vector table address");
+    }
+    if vbar & 0x7ff != 0 {
+        return Err("VBAR_EL1 is not 2 KiB aligned — exceptions land at a different address");
+    }
+
+    // --- Part 2: the dispatcher, driven directly ---
+    //
+    // `ExceptionFrame` is all-public and `dispatch` reads the frame rather than the live
+    // registers, so a synthetic one is enough. `elr`/`spsr` are untouched by this path
+    // (`dispatch`'s docs say so), and the EL0-test range needs no process.
+    let mut frame = super::exceptions::ExceptionFrame {
+        x: [0; 31],
+        elr: 0,
+        spsr: 0,
+        esr: 0,
+        far: 0,
+        sp_el0: 0,
+        tpidr_el0: 0,
+    };
+
+    frame.x[8] = abi::SYS_NULL;
+    dispatch(&mut frame);
+    if frame.x[0] != 0 {
+        return Err("SYS_NULL dispatch did not return 0");
+    }
+
+    // A number in neither the native ABI nor the EL0 test range. Taken well above both so
+    // it cannot become implemented by a later sub-phase adding a number — which is what
+    // happened to `ENOSYS_PROBE_NR`, twice, before 8.10 retired it.
+    frame.x[8] = u64::MAX / 2;
+    frame.x[0] = 0;
+    dispatch(&mut frame);
+    if frame.x[0] != ENOSYS {
+        return Err("an unimplemented syscall number did not return ENOSYS");
+    }
+
+    Ok(())
+}

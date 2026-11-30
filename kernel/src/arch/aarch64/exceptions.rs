@@ -678,6 +678,20 @@ pub fn init() {
     }
 }
 
+/// The address [`init`] installs into `VBAR_EL1`, read from the symbol.
+///
+/// Added in 8.10 for `syscall::test_syscall_round_trip`, which compares it against the
+/// register's live contents — the aarch64 counterpart of the x86 test asserting `LSTAR`
+/// points at `syscall_entry`. Reading the symbol here rather than duplicating the `extern`
+/// block in the test keeps one definition of where the table is.
+pub fn vector_table_addr() -> u64 {
+    unsafe extern "C" {
+        /// The table defined by the `global_asm!` block above.
+        static aarch64_vector_table: u8;
+    }
+    &raw const aarch64_vector_table as u64
+}
+
 // `trap_fp_access` and `verify_fp_trapped` lived here until 8.4e.
 //
 // They set `CPACR_EL1.FPEN = 0b00` and checked it, on the reasoning that a softfloat

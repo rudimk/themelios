@@ -198,28 +198,20 @@ fn sys_kill(current: crate::process::ProcessId, target: u64, sig: u64, ret: &mut
 
 /// Write a Linux process's stdout/stderr (fd 1/2).
 ///
-/// On x86_64 this routes to the calling container's per-container capture buffer (Phase
-/// 6.2, keyed by container id so the log survives the process) and mirrors to the serial
-/// console; a non-container Linux process just reaches serial.
+/// Routes to the calling container's per-container capture buffer (Phase 6.2, keyed by
+/// container id so the log survives the process) and mirrors to the serial console. A
+/// non-container Linux process just reaches serial.
 ///
-/// **On aarch64 it reaches serial only, because `mod container` is x86-gated until 8.10.**
-/// That is a real difference in behaviour rather than a stub: a Linux binary's output is
-/// still visible, and still visible *in the same place* for anything not running as a
-/// container, which is every Linux process this architecture can start today. What is
-/// missing is the capture buffer `docker logs` reads — and the test that depends on it,
-/// `test_container_logs`, is one of the seven still skipped here for 8.10.
-///
-/// 8.10 deletes this split: un-gating `mod container` makes the x86 arm correct for both.
-/// Deliberately *not* written as a trait or a registered sink, which would be scaffolding
-/// for one caller and one sub-phase.
+/// **Arch-neutral as of 8.10, and 8.9 predicted this exactly.** It carried an aarch64 arm
+/// that reached serial only, because `mod container` was x86-gated; 8.9 recorded that
+/// un-gating the module "deletes this split" and that `test_container_logs` was the test
+/// depending on it. It is deleted, and the prediction was confirmed by measurement rather
+/// than taken on trust: the first arm64 run of 8.10, with the module un-gated but this
+/// split still in place, failed with `test_container_logs: container stdout was not
+/// captured` and nothing else touching logs.
 pub(super) fn console_write(bytes: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let pid = crate::sched::current_process_id();
-        crate::container::registry::write_stdout(pid, bytes);
-    }
-    #[cfg(target_arch = "aarch64")]
-    crate::arch::aarch64::serial::write_bytes(bytes);
+    let pid = crate::sched::current_process_id();
+    crate::container::registry::write_stdout(pid, bytes);
 }
 
 /// `writev(fd, iov, iovcnt)` — gathered write of the `iovec[]` to fd 1/2.
