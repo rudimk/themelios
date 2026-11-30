@@ -189,17 +189,21 @@ follows parity rather than a hypothetical.
 extracted), ✅ 8.3 (virtio-mmio — the first sub-phase to move the ratchet, retiring
 **seven** skips, not the eight the plan projected), ✅ 8.4 (EL0: 8.4a–e — entry/exit,
 syscall dispatch, address spaces, the EL0 soak, FPSIMD context), and 8.5 (userspace
-servers on aarch64) is **in progress**: ✅ 8.5a (arch-partitioned server staging + the blob
+servers on aarch64) — ✅ 8.5a (arch-partitioned server staging + the blob
 hash manifest), ✅ 8.5b (the native syscall ABI on aarch64 — one number list shared by
 kernel and `libthemelios`, the IPC dispatcher, and `libthemelios`' 25 wrappers collapsed to
 three positional primitives per arch), ✅ 8.5c (**the userspace servers build for
 aarch64**: all seven flat servers plus `elf-smoke`, staged and hashed as
 `servers-arm64.sha256`), ✅ 8.5d (**the servers actually run**) — which completes 8.5 —
 ✅ **8.6 (storage)**, ✅ **8.7 (networking)**, ✅ **8.8 (arch-neutral Linux dispatcher,
-amd64-only, 0 skips by design)** and ✅ **8.9 (the aarch64 Linux table, retires 4)**. Next
-and last is **8.10** (containers + management API, retires 7 — the parity gate); GICv3 was
-*not* done before 8.6, 8.7, 8.8 or 8.9 and should not be next either, for the reason in the
-GICv3 note further down.
+amd64-only, 0 skips by design)**, ✅ **8.9 (the aarch64 Linux table, retires 4)** and
+✅ **8.10 (containers + management API, retires 7 — the parity gate)**.
+
+**GICv3 was never done**, at any point in the phase — it was scheduled after 8.5, then
+deferred past 8.6, 8.7, 8.8, 8.9 and 8.10 in turn. It retires no skips, so it never moved
+the parity measure, and the reason it was originally prioritised turned out to be false.
+See the GICv3 note further down; it is hardware-phase work now, not Phase 8 work left
+undone.
 
 **8.10 — containers and the management API: COMPLETE. THE PARITY GATE.** Seven skips
 retired — `test_container_run`, `test_container_isolation`, `test_container_confinement`,
