@@ -45,6 +45,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-limine-
 
+      - name: Harness unit tests (staging lists, suite-weakening lint)
+        run: cargo test -p xtask
+      
       - name: Install system dependencies
         run: |
           sudo apt-get update

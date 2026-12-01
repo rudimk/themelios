@@ -214,7 +214,6 @@ mod oci;
 
 /// Container runtime (Phase 5.5): unpack an image, assemble its rootfs, and launch
 /// its entrypoint as a capability-isolated Linux process.
-#[cfg(target_arch = "x86_64")]
 mod container;
 
 /// Minimal HTTP/1.1 primitives (Phase 6.0): shared byte-scanning helpers plus an
@@ -230,7 +229,6 @@ mod http;
 /// `CapType::Management` sentinel and audited. The syscall/IPC wrappers and the
 /// sentinel-cap grant land in Phase 6.4.
 #[allow(dead_code)] // driven by the api-server (6.4/6.5); tested directly in 6.3
-#[cfg(target_arch = "x86_64")]
 mod mgmt;
 
 // ----- Kernel entry point -----
@@ -637,11 +635,11 @@ fn boot_userspace() {
     // sentinel cap, serving the Docker Engine API on the default port. It listens via the
     // management ABI once the net server is up, retrying while that comes up.
     //
-    // x86-only because `mod mgmt` and `mod container` are, until 8.10 — which is the
-    // sub-phase that deletes this `cfg` and thereby gets the aarch64 side for free, this
-    // function being shared. Not exercised by CI (the test path runs `test_api_server`
-    // instead); the binary, grant, listen and serve are all covered there.
-    #[cfg(target_arch = "x86_64")]
+    // Arch-neutral as of 8.10, which un-gated `mod mgmt` and `mod container` — and the
+    // aarch64 side came for free, exactly as 8.7 predicted when it extracted this
+    // function: one `cfg` deleted, no new code. Still not exercised by CI on either arch
+    // (the test path runs `test_api_server` instead, and no amd64 shell smoke exists); the
+    // binary, the grant, the listen and the serve are all covered there.
     {
         let api_ep = ipc::create_endpoint("api-server");
         process::server::spawn_server(process::server::ServerConfig {
@@ -658,6 +656,22 @@ fn boot_userspace() {
             grant_management: true,
         });
     }
+
+    // **The end-of-bring-up sentinel. Do not key anything on an earlier line.**
+    //
+    // `cargo xtask arm64-shell-smoke` gates on this before it types a command, because
+    // commands issued while a ring-3 server is still being spawned come back wrong,
+    // intermittently and silently — `cat /version` printing nothing, `stat` reporting 0
+    // bytes, with no error from either. 8.7 found that, recorded it as a real defect still
+    // unfixed, and closed the window by gating on the last line this function printed.
+    //
+    // Which is exactly why the gate needs a line of its own rather than the last step's.
+    // 8.7's gate named `boot_net`'s "net server spawned (DHCP)"; 8.10 appended the
+    // api-server spawn *after* it, and the gate silently went back to firing mid-spawn —
+    // caught because `cat /docs/readme.txt` failed in a smoke run that had passed minutes
+    // earlier. The next sub-phase to append a bring-up step would have done it again. This
+    // line moves with the function instead.
+    println!("Userspace bring-up complete.");
 }
 
 // ----- Panic handler -----

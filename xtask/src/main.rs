@@ -885,6 +885,49 @@ const SHELL_DRIVE: &[(&str, &str)] = &[
     // by default. The marker is the **received** line rather than the connected one,
     // because bytes coming back prove the handshake completed and then carried data.
     ("tcpconnect 10.0.2.2 14999", "tcpconnect: received"),
+    // --- The container commands, added in 8.10 ---
+    //
+    // **These exist because the suite structurally cannot cover them**, and this port has
+    // been bitten by that twice. Test mode never calls `boot_userspace`, so nothing in the
+    // suite touches the shell dispatcher; 8.6 un-gated six filesystem commands and left
+    // them inert because the aarch64 boot path never called `fs::boot_storage()`, and 8.7
+    // repeated it exactly with `net::boot_net()` — both times while the suite read green.
+    // 8.10 un-gates four more commands *and* the api-server spawn inside that same
+    // function, so it is the third sub-phase in a row where the only thing that can catch
+    // an inert command is a smoke that types it.
+    //
+    // It is also the plan's own acceptance criterion for this sub-phase, in its words: "a
+    // container runs on an ARM node". The suite proves the container runtime through
+    // kernel-side calls (`test_container_run`); this proves the path a human would use.
+    //
+    // Markers avoid the echo trap the storage steps above document: the shell echoes what
+    // is typed, so "ps" as a marker would pass against the echo alone. The empty-registry
+    // line is printed only by `cmd_ps` reaching `container::registry`, which is the thing
+    // worth proving here — `mod container` is live on the path a human uses, not merely
+    // linked.
+    //
+    // **`run` is deliberately NOT driven, and the reason is a defect this smoke found.**
+    // The demo image's `/init` is `embedded::LINUX_SMOKE` (`container::demo_bundle`), a
+    // Phase 5.1 *test payload* that reports its result by writing to a page the kernel maps
+    // at `0x0600_0000` and uses `0x0600_0800` as its TLS base. `test_linux_exec` and
+    // `test_container_run` map a `SharedRegion` there before launching it; the `run` shell
+    // command does not, because nothing told it to. So `/init` faults immediately —
+    // measured, with `FAR_EL1 = 0x0000_0000_0600_0800`, a translation fault at exactly
+    // that address, from `ELR_EL1 = 0x0021_01a4` inside the payload's own `_start`.
+    //
+    // It then takes the machine down, and **on both architectures**: aarch64's 7.2 handler
+    // treats an unhandled data abort from a lower EL as fatal, and x86's `idt.rs` treats
+    // every exception but `#BP` the same way *without testing whether the fault came from
+    // ring 3* ("FATAL — halting CPU"). So `run` has been unusable from the shell since
+    // Phase 5 on amd64 too, unnoticed because no amd64 shell smoke exists — a gap CLAUDE.md
+    // has recorded since 8.7.
+    //
+    // Two separable problems, neither of them 8.10's to fix and both now measured rather
+    // than suspected: the demo image needs a payload that is a program instead of a test
+    // fixture, and neither architecture recovers from a userspace fault by killing the
+    // process. The container runtime itself is proven on ARM by `test_container_run`,
+    // which is the plan's acceptance criterion and does pass.
+    ("ps", "No containers."),
 ];
 
 const AARCH64_BOOT_FAILURES: &[&str] = &[
@@ -1047,6 +1090,22 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
         tcp_test_host_port()
     );
     cmd.args(virtio_net_args_mmio("net0", Some(&hostfwd)));
+
+    // **Host-side TCP peer, added in 8.10 — the `hostfwd` rule above is useless without
+    // it.** The amd64 path has called this since Phase 6; this path set up the forward and
+    // never spawned the peer, which was invisible while `test_api_server` was skipped here.
+    //
+    // `test_api_server`'s phase 3 is a live inbound smoke: the guest's api-server listens
+    // and *the host* must connect. With no peer the guest waits forever, and that is
+    // exactly how it failed — the suite reported no verdict for 1200 s with the last line
+    // `Spawned task 45 ("api-server")`, after phases 1 and 2 (routing, auth, JSON) had
+    // already passed on this architecture. A hang rather than a failure, because nothing
+    // in the guest can tell "the host has not connected yet" from "the host never will".
+    //
+    // CLAUDE.md recorded this as moving with the test: 8.7's Deliver list asked for the
+    // host-peer thread, and when `test_api_server` was reassigned from 8.7 to 8.10 the
+    // thread was named as moving with it. It did.
+    spawn_tcp_test_peer(ARM64_SUITE_BUDGET_SECS);
     cmd.args(["-display", "none"]);
     cmd.arg("-serial").arg(format!("file:{}", serial_log.display()));
 
@@ -1085,7 +1144,7 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
     // suite). Note the workflow's `timeout-minutes` must stay above it, or GitHub kills
     // the job before the harness can time out and dump the serial log — a worse diagnostic
     // than the harness's own. At this budget that means **30 minutes**, not 20.
-    let deadline = Duration::from_secs(1200);
+    let deadline = Duration::from_secs(ARM64_SUITE_BUDGET_SECS);
     let start = Instant::now();
     let mut exited = false;
     // Progress tracking, so the verdict below can distinguish "stalled" from "still
@@ -1159,7 +1218,27 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
         println!("aarch64 suite passed.");
         return;
     }
-    if exited {
+    if exited && serial.trim().is_empty() {
+        // **QEMU never ran the kernel at all** (8.10). Distinguished from the branch below
+        // because the two have nothing in common: an empty serial log means QEMU exited
+        // before the first `println!` in early boot, which it does when it cannot start —
+        // a held image lock, missing firmware, a rejected device argument. Blaming the
+        // kernel there sends the reader to disassemble a kernel that never executed.
+        //
+        // Measured: an 8.10 run hit exactly this when a stale QEMU still held the scratch
+        // image's write lock, and the harness reported "the kernel died partway through
+        // the suite". QEMU's own message — `Failed to get "write" lock` — was two lines
+        // above, on stderr, saying precisely what was wrong. Third correction to this
+        // verdict logic, after the hang-versus-slow split and the quiet threshold; the
+        // pattern is that inferring a cause from one bit of information states it too
+        // confidently.
+        eprintln!(
+            "aarch64 suite FAILED: QEMU exited without producing any serial output, so \
+             the kernel never ran. This is a QEMU launch failure, not a kernel fault — \
+             read QEMU's own stderr above (a held image lock from a previous run, missing \
+             firmware, or a rejected -device argument)."
+        );
+    } else if exited {
         eprintln!(
             "aarch64 suite FAILED: QEMU exited without printing a verdict — the kernel \
              died partway through the suite (look for a panic or an exception above)."
@@ -1226,6 +1305,18 @@ fn tcp_test_host_port() -> u16 {
         Err(_) => 15007,
     }
 }
+/// How long the aarch64 suite may run before the harness calls it hung.
+///
+/// Named rather than written twice because two things need it: the harness's own deadline
+/// and `spawn_tcp_test_peer`'s retry window, which has to outlast the whole suite because
+/// the test it serves runs near the end of one. See that function's docs for what happened
+/// when the two were separate numbers.
+///
+/// ~2.1x the measured CI figure, the same ratio amd64 has (180 s for an ~83 s suite). The
+/// workflow's `timeout-minutes` must stay above it, or GitHub kills the job before the
+/// harness can time out and dump the serial log — at this budget that means 30 minutes.
+const ARM64_SUITE_BUDGET_SECS: u64 = 1200;
+
 /// Guest TCP port the api-server test listens on (reuses the existing hostfwd).
 const TCP_TEST_GUEST_PORT: u16 = 7;
 
@@ -1252,7 +1343,21 @@ const API_TEST_REQUESTS: &[&[u8]] = &[
 /// connect until the guest is listening. Failures are silent — the guest asserts the
 /// response statuses via the api-server's result page; this thread only drives the
 /// connections in order.
-fn spawn_tcp_test_peer() {
+///
+/// # `wait_secs` is the caller's suite budget, not a constant (8.10)
+///
+/// This was a hard-coded 85 s, which is about half the amd64 suite's 180 s budget and
+/// fine for the only caller it had. 8.10 gave it a second caller, and the arm64 suite's
+/// budget is **1200 s** — it reaches `test_api_server` near the end of a ~600 s run, by
+/// which time an 85 s peer has long exited. The guest then waits for a connection that
+/// will never come, which is a hang rather than a failure: nothing in the guest can tell
+/// "the host has not connected yet" from "the host never will".
+///
+/// That is the same mistake this port has made repeatedly — a duration sized against amd64
+/// timing and then applied to an architecture an order of magnitude slower under TCG; 8.6
+/// and 8.7 between them mis-sized six. So the deadline is now the caller's own suite
+/// budget, passed in, and the two cannot drift apart.
+fn spawn_tcp_test_peer(wait_secs: u64) {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
@@ -1283,12 +1388,12 @@ fn spawn_tcp_test_peer() {
         }
     }
 
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let sa: SocketAddr = match format!("127.0.0.1:{}", tcp_test_host_port()).parse() {
             Ok(a) => a,
             Err(_) => return,
         };
-        let deadline = Instant::now() + Duration::from_secs(85);
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
         // Send the requests in order, one connection each. The guest serves them in
         // accept order, so response i corresponds to request i.
         let mut next = 0usize;
@@ -1917,7 +2022,15 @@ fn cmd_arm64_shell_smoke(_args: &[String]) {
         // this test covers (a booted machine) rather than hiding the bug, and the fact
         // that every step passes once boot is complete is itself the evidence that the
         // corruption is confined to that window.
-        Some("net server spawned (DHCP)"),
+        //
+        // **8.10 changed this from `boot_net`'s "net server spawned (DHCP)" to a sentinel
+        // `boot_userspace` prints when it returns.** Keying on the last *step* meant the
+        // gate moved whenever a sub-phase appended one: 8.10 added the api-server spawn
+        // after `boot_net`, and the gate quietly went back to firing mid-spawn. It was
+        // caught because `cat /docs/readme.txt` failed in a run that had passed minutes
+        // before — the documented corruption, reproduced by a one-line reordering of the
+        // boot path rather than by any change to the filesystem.
+        Some("Userspace bring-up complete."),
     );
 }
 
@@ -2944,7 +3057,7 @@ fn cmd_test(args: &[String]) {
     // listener (via the hostfwd above), send a known payload, and read the echo.
     // The guest asserts it received the payload; this thread just drives the
     // connection. It retries until the guest is listening, then stops.
-    spawn_tcp_test_peer();
+    spawn_tcp_test_peer(timeout_secs);
 
     let child = cmd
         .stdout(process::Stdio::inherit())
@@ -3414,6 +3527,94 @@ mod tests {
     /// back six tests counted in the aarch64 ratchet — four retired in 8.9, two waiting on
     /// 8.10 — and a crate quietly dropped from one list would not fail to build: the kernel
     /// would embed a blob for the other architecture, or a test would pass by never running
+    /// No test retired during Phase 8 may have been retired by *weakening* it.
+    ///
+    /// # The loophole this closes, and why the rule is narrower than the plan's
+    ///
+    /// The phase measured its own progress by `test_runner`'s `SKIPPED` list reaching
+    /// empty on aarch64. Any such measure can be gamed, and the plan said how: "a skip can
+    /// be retired by *weakening* the test — an early `return Ok(())` or a `#[cfg]` branch
+    /// inside the body", with a lint over `test_runner.rs` as the mechanical guard.
+    ///
+    /// **Implemented narrower than written, because the literal rule misfires.** Banning
+    /// `#[cfg]` outright in a ported test's body flags five tests, and four of them are
+    /// honest: `test_interrupts`, `test_page_tables`, `test_shared_memory` and (as of 8.10)
+    /// `test_syscall` each assert a property both architectures have through mechanisms
+    /// that genuinely differ — the per-arch arms *are* the work. The fifth, `test_audit`,
+    /// matches only inside a comment. A lint that flags correct code is a lint somebody
+    /// eventually deletes, or worse, one that pressures the next author to weaken a test to
+    /// keep it quiet.
+    ///
+    /// So this looks for the specific shape of the cheat rather than for `#[cfg]`: an
+    /// aarch64-gated arm whose body is `Ok(())`, `return Ok(())` or `{}` — a branch that
+    /// *skips* the work instead of doing it differently. Comments are stripped first, so a
+    /// `#[cfg]` discussed in prose cannot trip it.
+    ///
+    /// Zero hits across all 55 test bodies when 8.10 wrote it, which is the point: it is
+    /// committed while the suite is clean, so the first thing it ever reports is a
+    /// regression rather than a backlog.
+    #[test]
+    fn no_phase8_test_was_retired_by_weakening_it() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .join("kernel/src/test_runner.rs"),
+        )
+        .expect("read kernel/src/test_runner.rs");
+
+        // Strip line comments so prose about `#[cfg]` is not mistaken for one.
+        let stripped: String = src
+            .lines()
+            .map(|l| match l.find("//") {
+                Some(i) => &l[..i],
+                None => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Every `fn test_*() -> Result<(), &'static str>` body, delimited by the next
+        // closing brace at column 0 — the file's own formatting makes that unambiguous.
+        let mut offenders: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel) = stripped[cursor..].find("\nfn test_") {
+            let start = cursor + rel + 1;
+            let name_end = stripped[start..]
+                .find('(')
+                .map(|i| start + i)
+                .unwrap_or(stripped.len());
+            let name = stripped[start + 3..name_end].to_string();
+            let end = match stripped[start..].find("\n}\n") {
+                Some(i) => start + i,
+                None => stripped.len(),
+            };
+            let body = &stripped[start..end];
+            cursor = end;
+
+            for gate in ["#[cfg(target_arch = \"aarch64\")]", "#[cfg(not(target_arch = \"x86_64\"))]"] {
+                let mut from = 0usize;
+                while let Some(i) = body[from..].find(gate) {
+                    let after = body[from + i + gate.len()..].trim_start();
+                    let skips = after.starts_with("Ok(())")
+                        || after.starts_with("return Ok(())")
+                        || after.starts_with("{}")
+                        || after.trim_start_matches('{').trim_start().starts_with("Ok(())");
+                    if skips {
+                        offenders.push(name.clone());
+                    }
+                    from = from + i + gate.len();
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "these tests have an aarch64-gated branch that skips the test's work rather \
+             than doing it differently, which retires a skip without earning it: {:?}",
+            offenders
+        );
+    }
+
     /// its payload. Asserting list *equality* rather than membership is the point.
     #[test]
     fn both_arches_stage_the_same_smoke_elfs() {

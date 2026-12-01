@@ -58,4 +58,32 @@ pub mod abi {
     pub const SYS_TCP_SEND: u64 = 24;
     pub const SYS_TCP_RECV: u64 = 25;
     pub const SYS_MGMT: u64 = 26;
+
+    // --- `SYS_MGMT` verb selectors (slot 0) ---
+    //
+    // **Moved here in Phase 8.10, and this was the last hand-synced table in the ABI.**
+    // The kernel declared these in `arch/x86_64/syscall.rs` and `libthemelios` declared a
+    // second copy of all nine, under a comment admitting the arrangement: *"These must
+    // match the kernel's MGMT_OP_* selectors in arch/x86_64/syscall.rs (kept in sync by
+    // hand, like the other proto tables)."* They did match, 9 for 9, when 8.10 checked.
+    //
+    // The hazard is not that a number is wrong but what a wrong number *does*: slot 0
+    // selects the verb, so a drifted copy means the api-server asks for `list` and the
+    // kernel performs `create`. Nothing fails — the call succeeds, doing something else.
+    // Single-sourcing them is the same fix 8.5b applied to the syscall numbers above and
+    // 8.8 applied to the Linux table, arriving here last because `SYS_MGMT` was the last
+    // syscall to reach both architectures.
+    pub const MGMT_OP_LISTEN: u64 = 1;
+    pub const MGMT_OP_LIST: u64 = 2;
+    pub const MGMT_OP_INSPECT: u64 = 3;
+    pub const MGMT_OP_NODE_INFO: u64 = 4;
+    pub const MGMT_OP_CREATE: u64 = 5;
+    pub const MGMT_OP_START: u64 = 6;
+    pub const MGMT_OP_STOP: u64 = 7;
+    pub const MGMT_OP_LOGS: u64 = 8;
+    pub const MGMT_OP_AUDIT_DENY: u64 = 9;
+
+    /// Hard cap on the bytes a single `MGMT_OP_LOGS` call returns, independent of the
+    /// caller's buffer. The effective tail is `min(out_capacity, MGMT_LOGS_MAX)`.
+    pub const MGMT_LOGS_MAX: usize = 16 * 1024;
 }

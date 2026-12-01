@@ -146,12 +146,20 @@ const fn expected_acc() -> u64 {
     a = fold(a, CALL_REPLY[2]);
     a = fold(a, CALL_REPLY[3]);
     // Step 5: YIELD -> 0, UPTIME_MS -> non-zero (folded as 1), DEBUG_PRINT -> 0,
-    // NULL -> 0, and an unimplemented ABI number -> ENOSYS.
+    // NULL -> 0.
+    //
+    // **A sixth value used to be folded here and was removed in 8.10**: a probe calling a
+    // native ABI number aarch64 had not implemented yet, asserting it answered `ENOSYS`.
+    // 8.10 implemented the last one (`SYS_MGMT`), so there is no such number left and the
+    // probe could only have been satisfied by pointing it at something implemented —
+    // which `ENOSYS_PROBE_NR`'s docs explicitly ruled out before the case arose: *"by then
+    // there is no unimplemented number left to probe for, which is the point of the
+    // exercise."* Every number in the native ABI is now serviced on both architectures,
+    // and that is what the probe's deletion records.
     a = fold(a, 0);
     a = fold(a, 1);
     a = fold(a, 0);
     a = fold(a, 0);
-    a = fold(a, super::syscall::ENOSYS);
     a
 }
 
@@ -310,10 +318,6 @@ ipc_payload_start:
     svc  #0
     madd x22, x22, x25, x0
 
-    mov  x8, #{nr_unimpl}   // an ABI number aarch64 does not implement yet -> ENOSYS.
-    svc  #0                 // Folded raw, so returning 0 or falling through to the test
-    madd x22, x22, x25, x0  // range's own ENOSYS by accident both change the accumulator.
-
     // --- Exit with the accumulator ---
     mov  x8, #{nr_exit}
     mov  x0, x22
@@ -334,11 +338,6 @@ ipc_payload_end:
     nr_uptime = const crate::arch::syscall::abi::SYS_UPTIME_MS,
     nr_print = const crate::arch::syscall::abi::SYS_DEBUG_PRINT,
     nr_null = const crate::arch::syscall::abi::SYS_NULL,
-    // Not a literal ABI number: the dispatcher owns which numbers are still
-    // unimplemented, and naming one here duplicated that knowledge. 8.6 implemented
-    // `SYS_OPEN`, which this used to name, and the probe correctly went red — see
-    // `ENOSYS_PROBE_NR`'s docs, which record the episode and why the constant moved there.
-    nr_unimpl = const super::syscall::ENOSYS_PROBE_NR,
     nr_exit = const crate::arch::syscall::abi::SYS_EXIT,
     mul = const HASH_MUL,
     print_ch = const PRINT_CH,

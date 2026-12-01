@@ -12,7 +12,7 @@ ThemeliOS development is organized into phases. Each phase builds on the previou
 | **5** | OCI container support | Complete (core; real-image busybox, live registry transport, ring-3 oci-server deferred) |
 | **6** | Management API (Docker-compatible) | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port | Complete (ring-0 core) |
-| **8** | aarch64 parity (EL0, storage, net, containers) | In progress |
+| **8** | aarch64 parity (EL0, storage, net, containers) | Complete — parity reached |
 | **9** | Testing and benchmarks | Not started |
 | **10** | Kubernetes worker node | Not started |
 | **11** | GPU support across clouds | Not started |
@@ -207,7 +207,7 @@ milestone does not imply "containers on ARM".
 | 7.3 | Scheduler context switch + preemption | Complete |
 | 7.4 | Shell, portable tests on aarch64 CI, finalize | Complete |
 
-## Phase 8 — aarch64 parity (In progress)
+## Phase 8 — aarch64 parity (Complete)
 
 **Goal**: Bring aarch64 from the Phase 7 ring-0 kernel core to full amd64 parity.
 
@@ -215,12 +215,26 @@ Phase 7 delivered a *kernel core* on ARM: paging, exceptions, the GIC, the timer
 scheduler, and an in-kernel shell. What it did not deliver is everything above EL1 —
 userspace, storage, networking, containers, the management API. Phase 8 closes that gap.
 
-Parity has one measurable definition: the kernel's 55-test suite runs **55/55 on amd64 and
-46/55 on aarch64** as of sub-phase 8.9, with 9 tests carrying written skip reasons (it was
-16/55 when Phase 8 opened, 29/55 after 8.5, 35/55 after 8.6, 42/55 after 8.7). Parity is
-that skip list reaching zero. Every sub-phase names which entries it retires, and two of
-the nine that remain cannot be retired by porting at all — they are retired by reframing,
-with the decision made in the sub-phase that owns each.
+Parity had one measurable definition: the kernel's 55-test suite runs **55/55 on amd64**
+and, on aarch64, with **nothing skipped**. As of sub-phase 8.10 that is met —
+
+```
+amd64:   55 passed, 0 failed, 0 skipped, 0 arch-only, 55 total
+aarch64: 54 passed, 0 failed, 0 skipped, 1 arch-only, 55 total
+```
+
+— from 16/55 when the phase opened, through 29/55 after 8.5, 35/55 after 8.6, 42/55 after
+8.7 and 46/55 after 8.9. The single remaining entry is reported as `[ARCH]` rather than
+`[SKIP]`, a distinct category meaning "this test cannot exist on this architecture" as
+against "nobody has ported it yet": `test_pci_scan` asserts that PCI config space is
+readable and that a device has a non-zero BAR, neither of which exists on QEMU `virt`, and
+the assertions that would survive translation are already made on both architectures by
+`test_virtio_discovery` and `test_virtio_transport`. Writing an aarch64 body for it would
+have duplicated two existing tests to make a list read empty.
+
+Three tests were marked "cannot be retired by porting" over the phase's life. Two turned
+out to be portable after all, once the question became what property they assert rather
+than which registers they name — that is the lesson most worth carrying out of Phase 8.
 
 A caution about that sentence, because it has been wrong before and goes stale silently:
 it has read "54/54" and "16 running / 38 skipped" in the past, wrong on both counts, and
@@ -346,7 +360,34 @@ drift — only this prose can, and only reading it against a run catches that.
   then mutation-tested, and deleting it again changed nothing: the exception entry and exit
   stubs already carry the register in the interrupted task's own frame, so a userspace write
   comes back on `eret` whatever the scheduler did in between. The save was removed.
-- **8.10 — containers and the management API** — the parity gate.
+- **8.10 — containers and the management API** (done) — the parity gate. `mod container`
+  and `mod mgmt` un-gated with no code changes, the third time in four sub-phases; so did
+  the four container shell commands and the api-server spawn, which now runs at EL0 on
+  both architectures. Seven skips retired, and the shell went from 20 architecture gates
+  to 2 — both of which are the genuinely per-arch UART and interrupt-controller setup.
+
+  The real work was ABI hygiene. The management syscall's dispatcher named x86 registers,
+  so it moved to an arch-neutral module reading positional arguments — the third such move,
+  after the filesystem and socket dispatchers. Doing that safely needed the one place where
+  the positional API is per-ABI: on x86_64 the native and Linux conventions **cross** at
+  argument slots 4 and 5, so reading an output pointer through the wrong one would have the
+  kernel write a JSON document to a buffer *length* reinterpreted as an address — on amd64
+  only, invisible to an arm64 test run. And the nine verb selectors that pick which
+  management operation to perform existed in two hand-synced copies, kernel and userspace;
+  a drifted copy would not fail, it would perform a different operation successfully.
+
+  Three defects were predicted by notes earlier sub-phases had left, and each was confirmed
+  by a measurement rather than taken on trust: container stdout reaching the serial console
+  with no capture buffer, the management syscall still answering "not implemented", and the
+  test harness never starting the host-side peer the api-server's inbound test needs.
+
+  One finding is worth stating on its own, because it is older and larger than this
+  sub-phase: the `run` shell command halts the machine on **both** architectures, and has
+  since Phase 5. The demo image's init program is a test payload that reports results by
+  writing to a page the kernel maps for it, which the tests do and the shell does not — so
+  it faults immediately, and neither architecture recovers from a userspace fault by killing
+  the process. Both halves are now measured and recorded; the container runtime itself is
+  proven on ARM by the suite.
 
 The transport work goes first, ahead of EL0, even though EL0 holds the larger unknown: the
 spike retires that unknown, while the transport refactor touches *working* amd64 storage
