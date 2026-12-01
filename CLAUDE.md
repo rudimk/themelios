@@ -154,7 +154,7 @@ When starting or completing a phase, update all three locations (this table, the
 | **6** | Docker-compatible management API | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port (boot, memory, scheduler, shell) | Complete (ring-0 core; EL0/storage/net/containers deferred) |
 | **8** | aarch64 parity (EL0, storage, net, containers) | **Complete — parity reached** |
-| **9** | Testing and benchmarks | Not started |
+| **9** | Testing and benchmarks | **In progress — plan v2, nothing implemented** |
 | **10** | Kubernetes worker node (full parity) | Not started |
 | **11** | GPU support across clouds | Not started |
 | **12** | Production operations (observability, updates) | Not started |
@@ -165,6 +165,43 @@ _Single source of truth for "where are we / what's next". Update the relevant
 line when finishing a sub-phase. Detailed per-sub-phase checklists live in
 `.sisyphus/plans/` (tracked in git); the git commit history has the full
 narrative per commit._
+
+**Phase 9 — testing and benchmarks: IN PROGRESS. Plan v2 is written and reviewed;
+NOTHING is implemented.** Plan in `.sisyphus/plans/phase9-testing-benchmarks.md`, nine
+sub-phases, after three adversarial review passes that returned REVISE unanimously and
+falsified **eleven v1 claims** — including both architecture predicates 9.1 was built on,
+the dependency arrow between the first two sub-phases, and the acceptance criterion of the
+sub-phase that would have been written first, which passes against an unmodified kernel.
+One v1 sub-phase is cut and one is split into four. Read **Corrections from v1** at the
+foot of that file before trusting anything in it.
+
+**The finding that orders the phase: nothing in ThemeliOS fails cleanly.** A fault raised
+by ring 3 halts the machine on both architectures — `idt.rs:488-500` returns only for
+`#BP` and otherwise does `loop { cli; halt }`, with the privilege level *printed* and
+never tested in the decision; aarch64's EL0 aborts arrive at slot 8, fall through
+`_ => {}` at `exceptions.rs:514` and reach `panic!`. So every isolation test in the suite
+asserts a clamp that fires before the hardware would, and **cannot do otherwise**: the
+only way to learn what happens when a clamp is bypassed is to let ring 3 touch memory it
+does not own, which halts the node. `isolation-smoke` does probe from ring 3 and is
+refused; what has never been observed is a **hardware fault** from userspace.
+
+Three things it turned up that are true of `main` right now, independent of this phase:
+
+  * **`AddressSpace::destroy` frees page *tables* only** — its innermost loop frees the
+    leaf table and there is no loop over a PT's entries, so **the 4 KiB user data pages
+    are never freed**, and nothing else frees them either. A hostile userspace is a
+    memory-exhaustion attack today.
+  * **Zombie containers already exist.** `mgmt::start` sets `Running`, only `stop` sets
+    `Exited`, and `linux::thread::exit_group` never touches the registry — so a container
+    started through the management API whose `/init` exits normally sits at `Running` in
+    `docker ps` forever.
+  * **A stale `TaskId` hazard is latent behind an apparently unreachable branch.** A task
+    killed while blocked in `ipc_receive` stays in the endpoint's receiver queue, and a
+    later send would write `DELIVERY_TABLE[stale]` and `wake_task(stale)`. Harmless only
+    because `Scheduler::alloc_id`'s slot-reuse branch cannot be reached as written
+    (`sched/mod.rs:123-134`), so ids are never recycled and the task `Vec` grows forever
+    instead. **One well-intentioned fix to `alloc_id` turns that leak into cross-task
+    message injection into an unrelated live task.**
 
 **Phase 8 — aarch64 parity: COMPLETE. PARITY REACHED.**
 
@@ -180,9 +217,9 @@ QEMU `virt`, and the two assertions that would survive translation are already m
 architectures by `test_virtio_discovery` and `test_virtio_transport`. See 8.10 below for
 why inventing a body for it would have been the loophole rather than the fix.
 
-**The next phase is 9 (testing and benchmarks).** Real ARM server hardware remains
-deliberately unplanned — see the Tier 5 note further down, which is now the phase that
-follows parity rather than a hypothetical.
+**Phase 9 is now in progress — see above.** Real ARM server hardware remains deliberately
+unplanned — see the Tier 5 note further down, which is now the phase that follows parity
+rather than a hypothetical.
 
 **History:** ✅ 8.spike (EL0 round trip proven), ✅ 8.1
 (arch-neutral discovery seam + `PlatformInfo`), ✅ 8.2 (`VirtioTransport` trait + PCI impl

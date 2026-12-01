@@ -13,7 +13,7 @@ ThemeliOS development is organized into phases. Each phase builds on the previou
 | **6** | Management API (Docker-compatible) | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port | Complete (ring-0 core) |
 | **8** | aarch64 parity (EL0, storage, net, containers) | Complete — parity reached |
-| **9** | Testing and benchmarks | Not started |
+| **9** | Testing and benchmarks | In progress — plan v2, nothing implemented |
 | **10** | Kubernetes worker node | Not started |
 | **11** | GPU support across clouds | Not started |
 | **12** | Production operations (observability, updates) | Not started |
@@ -405,9 +405,27 @@ VMBus), so none of Phase 8's virtio work runs on any of them; and `qemu-system-a
 -M sbsa-ref` — GICv3, ACPI, TF-A + EDK2 firmware, no virtio at all, an entirely different
 memory map — is a genericity test costing a firmware image rather than hardware.
 
-## Phase 9 — Testing and benchmarks (Not started)
+## Phase 9 — Testing and benchmarks (In progress — plan v2, nothing implemented)
 
 **Goal**: Comprehensive test suite and performance benchmarks to validate the OS works correctly end-to-end.
+
+**The deliverable list below is the original roadmap's and has been re-scoped.** It was
+written before Phases 4–8 existed, and measured against the tree as it stands: six items
+are already delivered, four test features ThemeliOS does not have (resource limits,
+container networking, container `exec`, two live containers at once — all Phase 10), one
+belongs to the unwritten hardware/cloud phase, and real-image container tests are
+deferred again, blocked on the live registry transport deferred in Phase 5. The plan in
+`.sisyphus/plans/phase9-testing-benchmarks.md` carries the full row-by-row disposition.
+
+**The phase's central finding is that the deliverable below reading "all must fail
+cleanly" cannot be met today, because nothing fails cleanly**: a fault raised by ring 3
+halts the machine on both architectures (`arch/x86_64/idt.rs:488-500`,
+`arch/aarch64/exceptions.rs:514-595`). So every isolation test in the suite asserts a
+clamp that fires *before* the hardware would, and cannot do otherwise — the only way to
+learn what happens when the clamp is bypassed is to let ring 3 touch memory it does not
+own. The phase is therefore ordered: make the amd64 harness able to see (it currently
+inherits stdout and holds only an exit code), then recover from ring-3 faults, then build
+payloads that can provoke them, then the suite, and only then measurement.
 
 **Deliverables**:
 - CI infrastructure (GitHub Actions with QEMU, `isa-debug-exit` device for pass/fail exit codes)
