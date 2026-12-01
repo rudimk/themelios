@@ -325,10 +325,21 @@ the shell — test mode never calls `boot_userspace` — and this is the third s
 to un-gate commands in it after 8.6 and 8.7 each left a set inert. `run` is deliberately not
 driven, for the reason above.
 
-**Not enforced in CI yet:** the lint is an `xtask` unit test and CI runs no
-`cargo test -p xtask`, so it and the three existing unit tests — including 8.9's guard
-against the smoke-ELF lists diverging — have never run there. One workflow line fixes all
-four, handed over separately since this session cannot push `.github/workflows/`.
+**Now enforced in CI** (`385492d`, landed on the 8.10 branch before merge): `build.yml`
+runs `cargo test -p xtask` as the amd64 job's first step, before any apt install, so the
+lint and the three existing unit tests — including 8.9's guard against the smoke-ELF lists
+diverging — execute on every push. Confirmed from the job log rather than the exit code:
+`running 4 tests … 4 passed`.
+
+Note what the step does *not* protect, because the gap is the next reader's trap. The
+lint matches one syntactic shape in one file: an aarch64-gated arm whose body is
+`Ok(())`/`{}`. It cannot see `SUITE_SIZE` being lowered, nor an entry moved from `TESTS`
+to `SKIPPED` — the kernel's `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assertion simply
+**re-balances**, and it is an assertion about table sizes before anything runs, i.e.
+about the source file rather than about execution. So Phase 8's result — 0 skipped, 1
+arch-only — is defended by nothing but the number appearing in a log that no gate parses.
+A four-line `xtask` ratchet (`SUITE_SIZE >= 55`, `ARCH_ONLY.len() <= 1`) would fix that
+and is Phase 9 work.
 
 **8.9 — the aarch64 Linux table: COMPLETE.** The ratchet moves **42 → 46 of 55** (9 skips
 left, 2 of them unretirable by porting); amd64 stays **55/55, 0 skipped**. Four skips
