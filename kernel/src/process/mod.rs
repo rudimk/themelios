@@ -608,6 +608,15 @@ pub fn destroy_process(pid: ProcessId) -> bool {
     true
 }
 
+/// Whether `pid` names a live process-table entry.
+///
+/// `false` once `destroy_process` has run on it. The fault-recovery test (Phase 9.2) waits
+/// on this to know the reaper has finished, rather than on a guessed number of ticks.
+pub fn exists(pid: ProcessId) -> bool {
+    let table = PROCESS_TABLE.lock();
+    matches!(table.processes.get(pid.as_usize()), Some(Some(_)))
+}
+
 /// Add a task to a process's task list.
 ///
 /// Called when spawning a task within a process so the process tracks

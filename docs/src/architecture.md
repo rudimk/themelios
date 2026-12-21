@@ -114,6 +114,23 @@ The OS root filesystem is read-only. The entire OS image is a single artifact th
 
 This model treats nodes as cattle: if a node is unhealthy, replace it with a fresh one. No debugging on the node, no SSHing in, no manual fixes.
 
+## When userspace faults
+
+A capability system decides what a process may *ask* the kernel for. It says nothing about what happens when a process does something the hardware refuses: dereferences a bad pointer, executes an undefined instruction, touches a privileged register. Until Phase 9.2 the answer on both architectures was that the node halted. One bad pointer in one container took down every container on the machine.
+
+Since 9.2 the faulting task is killed and the node carries on:
+
+1. **The exception handler decides whether userspace raised the fault**, with a predicate that is exact for every vector:
+   - on x86_64, the privilege level the CPU pushed (`cs & 3 == 3`), not the page-fault error code's user bit, which means nothing for `#UD` or `#GP`;
+   - on aarch64, the vector slot ("lower EL, synchronous"), checked before the exception class.
+2. **Only for exceptions userspace can cause.** Each architecture lists them: page and protection faults, undefined or privileged instructions, alignment and arithmetic faults. Machine-level events (NMI, double fault, machine check, SError) stay fatal from any privilege level.
+3. **The task is marked dead, the fault is recorded and counted, and the scheduler switches away.** If the dead task were ever resumed, the kernel panics rather than returning it to the faulting instruction, where it would fault again forever.
+4. **A reaper task tears down the process**, killing any sibling threads and freeing its address space. This has to happen on a different task, because the handler is running on the dying task's kernel stack.
+
+Taking locks inside an exception handler is normally a deadlock risk. Here it is sound because of step 1: code running in userspace holds no kernel locks. That is why the predicate has to be exact. A kernel fault misread as a user fault, raised while the scheduler lock is held, would hang the handler with nothing printed.
+
+The test suite provokes one memory fault and one undefined instruction from ring 3 / EL0. For each, it checks that the recovery counter rose by exactly one and that the scheduler reports the task dead. At the end of a run the kernel prints `[test] RAN: <n> RECOVERED: <m>`, and the harness fails the run unless `m` equals the suite's expected fault count, read from the test source. Telling the container registry about a fault-killed container, recording an exit status and auditing the kill are Phase 9.3.
+
 ## Stopping and restarting a node
 
 Cattle still have to be put down deliberately. A node that vanishes is indistinguishable from one that crashed, and the difference matters to whatever is scheduling work onto it — so `arch::power` exposes two operations, `power_off` and `reset`, surfaced as the shell's `shutdown` and `reboot` and (eventually) as management-API verbs.

@@ -288,6 +288,27 @@ pub fn current_root() -> u64 {
     cpu::read_cr3() & !0xFFF
 }
 
+/// Stop translating through `root_phys` if it is the loaded root (Phase 9.2), by loading
+/// `kernel_root` instead.
+///
+/// `AddressSpace::destroy` calls this before freeing a process's PML4. `schedule()` writes
+/// CR3 only when the next task's process *has* a PML4, so switching from a dead user task
+/// to a kernel task (PID 0) leaves the dead process's PML4 in CR3 — and the reaper, or a
+/// test tearing down an exited server, then frees the very frames the CPU is walking.
+/// That survives only until a freed table frame is reused and zeroed, at which point the
+/// kernel half vanishes from under the running code. Every kernel-half entry is shared,
+/// so the kernel root maps the running code identically.
+///
+/// # Safety
+///
+/// `kernel_root` must be the kernel's own PML4.
+pub unsafe fn release_user_root(root_phys: u64, kernel_root: u64) {
+    if current_root() == root_phys {
+        // SAFETY: forwarded — the kernel root maps all kernel code, stacks and the HHDM.
+        unsafe { activate(kernel_root) };
+    }
+}
+
 /// Invalidate the TLB entry for a single virtual address.
 ///
 /// # Safety

@@ -156,6 +156,9 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_container_registry", func: test_container_registry },
     TestCase { name: "test_container_logs",    func: test_container_logs },
     TestCase { name: "test_management_capability", func: test_management_capability },
+    // Phase 9.2. Last, so a regression that halts the node on a userspace fault fails
+    // after every other test has reported rather than taking the whole suite with it.
+    TestCase { name: "test_userspace_fault_kills_task", func: test_userspace_fault_kills_task },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -281,7 +284,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 55;
+const SUITE_SIZE: usize = 56;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -349,6 +352,23 @@ pub fn run_tests() -> ! {
         SKIPPED.len(),
         ARCH_ONLY.len(),
         TESTS.len() + SKIPPED.len() + ARCH_ONLY.len()
+    );
+    // M1(c) of the Phase 9 plan. Every test in `TESTS` reported exactly once: a loop that
+    // stopped early would still reach here and, on x86, exit 3 — the summary above adds
+    // the tables' sizes, not what ran. The harness checks the same equation from outside.
+    assert!(
+        passed + failed == TESTS.len(),
+        "run_tests: {} of {} tests reported",
+        passed + failed,
+        TESTS.len()
+    );
+    // `RECOVERED` is the live counter, never a constant: the harness compares it with
+    // `EXPECTED_FAULTS_RECOVERED` read from this file's source, so the two sides of the
+    // check come from different places.
+    println!(
+        "[test] RAN: {} RECOVERED: {}",
+        passed + failed,
+        crate::fault::faults_recovered()
     );
     println!("----------------------------------------");
     println!();
@@ -4537,7 +4557,10 @@ fn test_container_run() -> Result<(), &'static str> {
         return Err("container entrypoint did not run (loaded from rootfs?)");
     }
 
-    // The exit status was captured by exit_group.
+    // The exit status was captured by exit_group — once the container has actually reached
+    // it. The result page is written before `exit_group`, so wait for the exit rather than
+    // reading the status once; see the same fix in `test_container_registry` (Phase 9.2).
+    let _ = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || process::exit_status(pid).is_some());
     let status = process::exit_status(pid);
     process::destroy_process(pid);
     match status {
@@ -5154,6 +5177,16 @@ fn test_container_registry() -> Result<(), &'static str> {
     if !ran {
         process::destroy_process(by_name.pid);
         return Err("db container did not run");
+    }
+    // Wait for the exit itself, not just the result. The payload writes `RESULT_MAGIC`
+    // and its stdout line *before* it calls `exit_group`, so the loop above can see the
+    // magic while the task is still running. Reading `exit_status` once at that moment
+    // found `None`, skipped `note_exit`, and left the row `Running`. That was observed in
+    // a Phase 9.2 aarch64 run under load: `linux-smoke ok` printed, no `exit_group` line,
+    // then `db row not Exited(0)`. A pre-existing race, not a 9.2 regression.
+    if !wait_ticks(SERVER_READY_TIMEOUT_TICKS, || process::exit_status(by_name.pid).is_some()) {
+        process::destroy_process(by_name.pid);
+        return Err("db container reported its result but never exited");
     }
     if let Some(code) = process::exit_status(by_name.pid) {
         registry::note_exit(by_name.pid, code);
@@ -5855,3 +5888,259 @@ fn test_api_server() -> Result<(), &'static str> {
     Ok(())
 }
 
+// ============================================================
+//  test_userspace_fault_kills_task — Phase 9.2
+// ============================================================
+
+/// How many userspace faults the whole suite provokes, and therefore what `RECOVERED`
+/// must read at the end of a run.
+///
+/// The harness (`xtask`'s `check_suite_serial`) reads this constant **out of this file**
+/// and fails the run unless the kernel's printed `RECOVERED:` equals it — the number comes
+/// from the live counter, the expectation from the source, and neither can quietly follow
+/// the other. A test that provokes a fault must raise this in the same commit, exactly as
+/// a new test must raise `SUITE_SIZE`.
+const EXPECTED_FAULTS_RECOVERED: usize = 2;
+
+// The two ring-3 payloads, one per fault class, assembled rather than hand-encoded (the
+// `process::init` mechanism). Each is loaded as a flat server binary at the server code
+// address and entered at its first byte. Neither makes a syscall, so neither depends on a
+// syscall table; each faults on its first or second instruction, and what follows the
+// faulting instruction is a second, different fault — so a kernel that resumed the task
+// past the first one instead of killing it would be caught by the class and count checks
+// rather than by luck.
+//
+// The memory fault stores to virtual address 0. No server maps page 0, on either
+// architecture, so this is a not-present / translation fault from userspace.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+.section .rodata
+.balign 16
+.globl fault_payload_mem_start
+.globl fault_payload_mem_end
+.globl fault_payload_ud_start
+.globl fault_payload_ud_end
+fault_payload_mem_start:
+    mov qword ptr [0], 0x5A
+    ud2
+fault_payload_mem_end:
+fault_payload_ud_start:
+    ud2
+    mov qword ptr [0], 0x5A
+fault_payload_ud_end:
+"#
+);
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    r#"
+.section .rodata
+.balign 16
+.globl fault_payload_mem_start
+.globl fault_payload_mem_end
+.globl fault_payload_ud_start
+.globl fault_payload_ud_end
+fault_payload_mem_start:
+    mov  x1, xzr
+    str  x1, [x1]
+    udf  #0
+fault_payload_mem_end:
+fault_payload_ud_start:
+    udf  #0
+    mov  x1, xzr
+    str  x1, [x1]
+fault_payload_ud_end:
+"#
+);
+
+unsafe extern "C" {
+    static fault_payload_mem_start: u8;
+    static fault_payload_mem_end: u8;
+    static fault_payload_ud_start: u8;
+    static fault_payload_ud_end: u8;
+}
+
+/// The bytes between two `global_asm!` labels.
+fn asm_blob(start: *const u8, end: *const u8) -> &'static [u8] {
+    // SAFETY: each pair of symbols is defined by the `global_asm!` above and brackets a
+    // contiguous run of bytes in `.rodata`, which lives for the whole kernel lifetime.
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}
+
+/// Provoke one userspace fault and check, from outside the faulting task, that it was
+/// recovered from by killing that task — **M1(a) and (b)** of the Phase 9 plan.
+///
+/// The assertions, and the failure each one catches:
+///
+/// * The recovery counter rises by **exactly one**. `>=` would pass a fault storm — a task
+///   resumed into its faulting instruction, re-faulting forever while the node "lives".
+///   Checked twice: once when the fault is recorded, and again after a settling period,
+///   so a storm that starts *after* the first read is caught too.
+/// * The record names this process and the expected class (and, for the memory fault,
+///   address 0), with a PC inside the payload — so the counter cannot be satisfied by some
+///   *other* fault elsewhere in the system.
+/// * The task's state is **read out of the scheduler**: `Dead`, or its slot already
+///   reclaimed (which `cleanup_dead_tasks` does only to dead tasks), and not in the ready
+///   queue. Death is read, never inferred from "the suite carried on".
+/// * The process is gone: the reaper ran `destroy_process` on it.
+fn provoke_userspace_fault(
+    name: &'static str,
+    binary: &'static [u8],
+    expect: crate::fault::FaultClass,
+    expect_raw: u64,
+) -> Result<(), &'static str> {
+    use crate::fault;
+    use crate::process;
+    use crate::process::server::{spawn_server, ServerConfig};
+    use crate::sched::{self, task::TaskState};
+
+    /// Where `spawn_server` loads a flat binary (`process::server::SERVER_CODE_VIRT`).
+    const CODE_VIRT: u64 = 0x0020_0000;
+
+    let before = fault::faults_recovered();
+    let pid = spawn_server(ServerConfig {
+        name,
+        binary,
+        fs_endpoint: 0,
+        block_endpoint: 0,
+        shared: None,
+        client_shared: None,
+        heap_bytes: 0,
+        arg0: 0,
+        arg1: 0,
+        filesystem_mount: None,
+        grant_management: false,
+    });
+
+    // Wait for the fault to be recorded *and* the reaper to have torn the process down.
+    let done = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || {
+        fault::record_for_process(pid).is_some() && !process::exists(pid)
+    });
+    let record = fault::record_for_process(pid);
+    if !done {
+        return Err(match record {
+            None => "the payload never faulted, or the fault was not recovered (no record)",
+            Some(_) => "the fault was recorded but the reaper never destroyed the process",
+        });
+    }
+    let record = record.unwrap();
+
+    if fault::faults_recovered() != before + 1 {
+        return Err("faults_recovered did not rise by exactly one for one provoked fault");
+    }
+    if record.class != expect {
+        return Err("the recorded fault has the wrong class");
+    }
+    if record.raw != expect_raw {
+        return Err("the recorded fault has the wrong vector / exception class");
+    }
+    if expect == fault::FaultClass::Memory && record.addr != 0 {
+        return Err("the memory fault did not report address 0 (CR2 / FAR_EL1)");
+    }
+    if !(CODE_VIRT..CODE_VIRT + binary.len() as u64).contains(&record.pc) {
+        return Err("the recorded PC is outside the payload — some other fault was counted");
+    }
+
+    match sched::task_state(record.task) {
+        None | Some(TaskState::Dead) => {}
+        Some(_) => return Err("the faulting task is not Dead in the scheduler"),
+    }
+    if sched::is_queued(record.task) {
+        return Err("the faulting task is still in the ready queue");
+    }
+
+    // Settle, then re-check the counter: a storm that begins after the first read (a dead
+    // task resumed later) shows up here as a second increment.
+    let _ = wait_ticks(10, || false);
+    if fault::faults_recovered() != before + 1 {
+        return Err("faults_recovered kept rising after the kill — a fault storm");
+    }
+    match sched::task_state(record.task) {
+        None | Some(TaskState::Dead) => Ok(()),
+        Some(_) => Err("the faulting task came back to life after the kill"),
+    }
+}
+
+/// A userspace fault kills the faulting task, not the node — Phase 9.2's acceptance.
+///
+/// Before 9.2 this test could not exist: either payload halted the machine on both
+/// architectures (amd64 `FATAL — halting CPU`, a hang to the harness; aarch64 `panic!`, a
+/// death mid-suite). Its passing line is therefore the node surviving two hardware faults
+/// raised by userspace — one per class the recovery path distinguishes:
+///
+/// * **memory** — a store to an unmapped address (`#PF` / data abort from EL0);
+/// * **instruction** — an undefined instruction (`#UD` / EC `0x00`). This is the case the
+///   v1 plan's predicate got wrong on amd64: `#UD` pushes no error code, so the `#PF`
+///   U/S bit it keyed on reads 0, "kernel", and halts.
+fn test_userspace_fault_kills_task() -> Result<(), &'static str> {
+    use crate::fault::FaultClass;
+    // SAFETY: taking the addresses of linker symbols; nothing is read through them here.
+    let (mem, ud) = unsafe {
+        (
+            asm_blob(&raw const fault_payload_mem_start, &raw const fault_payload_mem_end),
+            asm_blob(&raw const fault_payload_ud_start, &raw const fault_payload_ud_end),
+        )
+    };
+    // The raw cause each payload must produce: amd64 vector numbers, aarch64 `ESR.EC`s.
+    #[cfg(target_arch = "x86_64")]
+    let (mem_raw, ud_raw) = (14, 6); // #PF, #UD
+    #[cfg(target_arch = "aarch64")]
+    let (mem_raw, ud_raw) = (0x24, 0x00); // data abort from a lower EL, unknown reason
+    provoke_userspace_fault("fault-mem", mem, FaultClass::Memory, mem_raw)?;
+    provoke_userspace_fault("fault-ud", ud, FaultClass::Instruction, ud_raw)?;
+    destroy_moves_off_installed_root()
+}
+
+/// Destroying a process whose root the CPU is still translating through moves the CPU
+/// off it first (the `AddressSpace::destroy` guard, Phase 9.2).
+///
+/// The reaper is what makes this the common case: switching from a fault-killed task to a
+/// kernel task never touches CR3 / `TTBR0_EL1`, so the dead process's root is normally
+/// still installed when it is torn down. Freeing it there is a use-after-free that the
+/// fault test above **cannot** see — measured: deleting the guard leaves that test and
+/// the whole suite green, because a freed table frame keeps its contents until something
+/// reuses it. So the property is checked directly instead: install a fresh process's
+/// root, destroy the process, and read the hardware register back.
+///
+/// Interrupts are masked throughout, or a context switch between the install and the
+/// destroy could move the CPU off the root by itself and make this pass vacuously.
+fn destroy_moves_off_installed_root() -> Result<(), &'static str> {
+    use crate::process;
+
+    let (pid, _) = process::create_process("root-guard", None);
+    #[cfg(target_arch = "x86_64")]
+    let root = process::with_address_space(pid, |a| a.root_phys().as_u64())
+        .ok_or("root-guard process has no address space")?;
+    #[cfg(target_arch = "aarch64")]
+    let (root, asid) = process::with_address_space(pid, |a| (a.root_phys().as_u64(), a.asid()))
+        .ok_or("root-guard process has no address space")?;
+
+    #[cfg(target_arch = "x86_64")]
+    let installed_root = crate::arch::paging::current_root;
+    #[cfg(target_arch = "aarch64")]
+    let installed_root = crate::arch::paging::current_user_root;
+
+    crate::arch::irq::disable();
+    // SAFETY: a fresh user root. On x86 its upper half is a copy of the kernel's, so the
+    // running code stays mapped; on aarch64 it governs only the (unused) low half.
+    #[cfg(target_arch = "x86_64")]
+    unsafe { crate::arch::paging::activate(root) };
+    #[cfg(target_arch = "aarch64")]
+    unsafe { crate::arch::paging::activate_user(root, asid) };
+    let took = installed_root() == root;
+    let destroyed = process::destroy_process(pid);
+    let still_on_it = installed_root() == root;
+    crate::arch::irq::enable();
+
+    if !took {
+        return Err("could not install the root-guard process's root (test is vacuous)");
+    }
+    if !destroyed {
+        return Err("destroy_process refused the root-guard process");
+    }
+    if still_on_it {
+        return Err("destroy_process freed the address space the CPU is translating through");
+    }
+    Ok(())
+}

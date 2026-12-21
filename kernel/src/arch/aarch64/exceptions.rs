@@ -175,10 +175,38 @@ const EC_DATA_ABORT_CURRENT: u64 = 0x25;
 const EC_ILLEGAL_STATE: u64 = 0x0E;
 const EC_BRK: u64 = 0x3C;
 
+/// `ESR_EL1.EC` for "unknown reason" — what an undefined instruction (`udf`) raises.
+const EC_UNKNOWN: u64 = 0x00;
+
+/// Exception classes an EL0 program can raise by what it executes, arriving at the
+/// lower-EL synchronous slot — the ones that kill the faulting task rather than the node
+/// (Phase 9.2).
+///
+/// Enumerated, so a class nobody considered stays fatal. `svc` (0x15) is absent because
+/// it has its own arm. SError (0x2F) is absent because it is asynchronous and arrives at
+/// slot 11, where it cannot be pinned on the interrupted instruction.
+///
+/// Note the plan's own warning applies here too: **0x18 is the ARM form of "privileged
+/// instruction from ring 3"** — an EL0 `mrs`/`msr` of an EL1 register traps with it, not
+/// with an abort — so a list of abort classes alone would have missed the case the
+/// roadmap names.
+const EL0_RECOVERABLE_ECS: [u64; 10] = [
+    EC_UNKNOWN,           // 0x00 — undefined instruction (`udf`)
+    0x07,                 // FP/SIMD access trapped (CPACR_EL1.FPEN)
+    EC_ILLEGAL_STATE,     // 0x0E — illegal execution state
+    0x18,                 // trapped MSR/MRS/system instruction
+    EC_INSTR_ABORT_LOWER, // 0x20 — instruction abort from EL0
+    0x22,                 // PC alignment fault
+    EC_DATA_ABORT_LOWER,  // 0x24 — data abort from EL0
+    0x26,                 // SP alignment fault
+    0x2C,                 // trapped floating-point exception
+    EC_BRK,               // 0x3C — `brk` executed at EL0
+];
+
 /// Human-readable name for an exception class, for diagnostics.
 fn ec_name(ec: u64) -> &'static str {
     match ec {
-        0x00 => "unknown reason",
+        EC_UNKNOWN => "unknown reason",
         0x07 => "SVE/SIMD/FP access trapped (CPACR_EL1.FPEN)",
         EC_SVC64 => "SVC (AArch64)",
         EC_INSTR_ABORT_LOWER => "instruction abort from a lower EL",
@@ -188,6 +216,8 @@ fn ec_name(ec: u64) -> &'static str {
         EC_DATA_ABORT_CURRENT => "data abort at EL1",
         0x26 => "SP alignment fault",
         EC_ILLEGAL_STATE => "Illegal Execution State (PSTATE.IL)",
+        0x18 => "trapped MSR/MRS or system instruction",
+        0x2C => "trapped floating-point exception",
         EC_BRK => "BRK (software breakpoint)",
         _ => "unclassified",
     }
@@ -499,6 +529,32 @@ pub unsafe extern "C" fn aarch64_exception_entry(frame: &mut ExceptionFrame, tag
             // in a way no test would attribute to this line.
             debug_assert_irqs_masked("SVC vector exit");
             return;
+        }
+
+        // Synchronous from EL0, and not a syscall: a fault userspace caused (Phase 9.2).
+        //
+        // **Slot first, then the class** — the same order the `svc` arm uses and for the
+        // same reason. The slot is what says the exception came from EL0; the class only
+        // says what kind it was. A data abort at EL1 arrives at slot 4 with a different
+        // EC, so it cannot reach this arm, and stays fatal below.
+        //
+        // The kill path takes the scheduler lock, which is sound because EL0 holds no
+        // kernel lock: the slot guarantees the interrupted context was userspace. See
+        // `crate::fault` for the whole argument.
+        TAG_LOWER_A64_SYNC if EL0_RECOVERABLE_ECS.contains(&ec) => {
+            let (class, addr) = match ec {
+                EC_DATA_ABORT_LOWER | EC_INSTR_ABORT_LOWER => {
+                    (crate::fault::FaultClass::Memory, frame.far)
+                }
+                EC_UNKNOWN => (crate::fault::FaultClass::Instruction, 0),
+                // `FAR_EL1` is written for aborts and alignment faults only; for the rest
+                // it is whatever the last abort left there, so it is not reported.
+                0x22 => (crate::fault::FaultClass::Other, frame.far),
+                _ => (crate::fault::FaultClass::Other, 0),
+            };
+            // `schedule()` asserts this too, but asserting it here names the vector.
+            debug_assert_irqs_masked("EL0 fault kill");
+            crate::fault::kill_current_for_fault(class, ec, frame.elr, addr);
         }
 
         // Synchronous at EL1.

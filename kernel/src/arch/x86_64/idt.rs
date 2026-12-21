@@ -378,6 +378,35 @@ const EXCEPTION_NAMES: [&str; 22] = [
     "Control Protection (#CP)",          // 21
 ];
 
+/// Exception vectors a ring-3 program can raise by what it executes, and which therefore
+/// kill the faulting task rather than the node when they come from ring 3 (Phase 9.2).
+///
+/// Enumerated rather than "everything but a deny-list", so a vector nobody considered is
+/// fatal by default. Excluded, and why:
+///
+/// * `#DB` (1) — no debugging facility is exposed to userspace, so a `#DB` is a kernel
+///   configuration event, not a program fault.
+/// * NMI (2), `#DF` (8), `#MC` (18) — machine events, not the interrupted instruction's.
+/// * `#BP` (3) — resumed for every ring by the arm above, as it always has been. (aarch64
+///   kills an EL0 `brk` instead; the asymmetry predates 9.2 and is recorded in the plan.)
+/// * 9, 15, 20 — legacy, reserved, or virtualization-only.
+const USER_RECOVERABLE_VECTORS: [usize; 14] = [
+    0,  // #DE — divide error
+    4,  // #OF — INTO
+    5,  // #BR — BOUND
+    6,  // #UD — invalid opcode
+    7,  // #NM — FPU not available
+    10, // #TS — invalid TSS (an iretq/far transfer userspace can provoke)
+    11, // #NP — segment not present (loading a selector)
+    12, // #SS — stack-segment fault (non-canonical rsp)
+    13, // #GP — privileged instruction, non-canonical address
+    14, // #PF — page fault
+    16, // #MF — x87 floating-point error
+    17, // #AC — alignment check (EFLAGS.AC is user-settable)
+    19, // #XF — SIMD floating-point error
+    21, // #CP — control protection
+];
+
 // --- Global tick counter ---
 
 /// Monotonically increasing tick counter, incremented by the IRQ0 (PIT timer)
@@ -464,12 +493,15 @@ extern "C" fn exception_handler(frame: &InterruptStackFrame) {
     println!("  RFLAGS:     {:#018X}", frame.rflags);
 
     // Page faults: print CR2, which holds the virtual address that caused the fault.
-    // CR2 is set by the CPU before invoking the #PF handler.
+    // CR2 is set by the CPU before invoking the #PF handler. Kept for the ring-3 recovery
+    // path below, which records it.
+    let mut fault_addr = 0u64;
     if vector == 14 {
         let cr2: u64;
         unsafe {
             asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
         }
+        fault_addr = cr2;
         println!("  CR2 (fault addr): {:#018X}", cr2);
 
         // Decode the page fault error code bits for easier debugging
@@ -490,9 +522,47 @@ extern "C" fn exception_handler(frame: &InterruptStackFrame) {
         return;
     }
 
-    // All other exceptions in kernel mode are fatal. We don't have recovery
-    // mechanisms yet (no page fault handler that maps pages, no GPF recovery).
-    // Print a message and halt permanently.
+    // --- Ring-3 fault recovery (Phase 9.2) ---
+    //
+    // **The predicate is the CPL the CPU pushed, `cs & 3`, and nothing else.** Until 9.2
+    // this handler printed the privilege level and never tested it, so a fault raised by
+    // ring 3 halted the node exactly as a kernel bug did. The tempting predicate is the
+    // `#PF` error code's U/S bit (`code & 4`, decoded above) and it is wrong twice: it is
+    // meaningful only for vector 14 (`#UD` pushes no error code, so a ring-3 `#UD` reads
+    // as kernel and halts), and for `#GP`/`#NP`/`#TS`/`#SS` the code is a selector index
+    // whose bit 2 is part of the index (so a *kernel* `#GP` on an odd index reads as
+    // user). The second direction is the dangerous one: the recovery path takes the
+    // scheduler lock, which is sound only because ring 3 holds no kernel locks — a kernel
+    // fault misread as a user fault while `schedule()` holds `SCHEDULER` would deadlock
+    // here with nothing printed. `cs` is pushed for every vector and its RPL is the CPL
+    // the CPU was running at, so it is exact for all 22.
+    //
+    // Then the vector must be one userspace can cause. NMI, `#DF` and `#MC` are not about
+    // the interrupted instruction and stay fatal from any ring.
+    let from_ring3 = frame.cs & 3 == 3;
+    if from_ring3 && USER_RECOVERABLE_VECTORS.contains(&vector) {
+        let class = match vector {
+            14 => crate::fault::FaultClass::Memory,
+            6 => crate::fault::FaultClass::Instruction,
+            _ => crate::fault::FaultClass::Other,
+        };
+        crate::fault::kill_current_for_fault(class, vector as u64, frame.rip, fault_addr);
+    }
+
+    // All other exceptions are fatal: every exception raised in ring 0 (we have no page
+    // fault handler that maps pages, no GPF recovery), and the machine-level ones from any
+    // ring. Print a message and halt permanently.
+    //
+    // Name the task through the lock-free hint `schedule()` writes, never through
+    // `sched::current_task_id()`: that takes `SCHEDULER`, and a fault raised while it is
+    // held would deadlock right here.
+    println!(
+        "  task:       {} (last scheduled; lock-free hint)",
+        crate::sched::CURRENT_TASK_HINT.load(core::sync::atomic::Ordering::Relaxed)
+    );
+    if from_ring3 {
+        println!("  (raised from ring 3, but vector {} is not one userspace can cause)", vector);
+    }
     println!("  FATAL — halting CPU");
     loop {
         cpu::cli();

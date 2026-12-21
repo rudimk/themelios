@@ -231,6 +231,10 @@ mod http;
 #[allow(dead_code)] // driven by the api-server (6.4/6.5); tested directly in 6.3
 mod mgmt;
 
+/// Ring-3 fault recovery (Phase 9.2): a userspace fault kills the faulting task and hands
+/// its process to a reaper task, instead of halting the node.
+mod fault;
+
 // ----- Kernel entry point -----
 
 /// The kernel entry point. Limine bootloader jumps here after loading the
@@ -530,6 +534,11 @@ fn kmain_x86_64() -> ! {
     // Task 0 = bootstrap (main), Task 1 = idle.
     process::assign_task_to_kernel(0);
     process::assign_task_to_kernel(1);
+
+    // The reaper task, which tears down processes whose task was killed by a userspace
+    // fault (Phase 9.2). Spawned before anything can create a userspace process; until it
+    // exists, a fault-killed process is reported and left undestroyed.
+    fault::init();
 
     // --- Syscall/sysret initialization ---
     //

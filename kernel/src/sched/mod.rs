@@ -87,6 +87,22 @@ use crate::process::ProcessId;
 use crate::arch::context::{self, TaskContext};
 use task::{Task, TaskId, TaskState, TOTAL_STACK_PAGES};
 
+/// The id of the task `schedule()` last switched to, readable **without** the scheduler
+/// lock — amd64 only (Phase 9.2).
+///
+/// For the fatal-exception reporter in `idt.rs`, which must name the faulting task and must
+/// not take `SCHEDULER` to do it: `schedule()` holds that lock for most of its body, so a
+/// kernel fault raised under it would deadlock in the handler with nothing printed. aarch64
+/// solved this in 7.3 with the `TPIDR_EL1` per-CPU block; x86's `PerCpu` (two fields, both
+/// for the syscall path) has nothing equivalent.
+///
+/// A plain static, **not** a `PerCpu` field: `isr_common` does not `swapgs`, so on an
+/// exception from ring 3 the GS base is the user's, and a `gs:`-relative read or write
+/// there would go through an address userspace chose.
+#[cfg(target_arch = "x86_64")]
+pub static CURRENT_TASK_HINT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 /// Whether the scheduler has been initialized. Checked by the timer interrupt
 /// handler to avoid calling `schedule()` before the scheduler exists.
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -440,6 +456,11 @@ pub fn schedule() {
         // Mark the next task as Running and update current_id.
         sched.tasks[next_id].as_mut().unwrap().state = TaskState::Running;
         sched.current_id = next_id;
+
+        // The lock-free task hint amd64's fatal-exception reporter reads (Phase 9.2). The
+        // aarch64 equivalent is the `TPIDR_EL1` per-CPU block, published further down.
+        #[cfg(target_arch = "x86_64")]
+        CURRENT_TASK_HINT.store(next_id, Ordering::Relaxed);
 
         // Re-establish KERNEL_GS_BASE = &PER_CPU on EVERY switch — including
         // switches to kernel-only tasks (idle, bootstrap) with no ring-3 kernel
@@ -828,6 +849,56 @@ pub fn kill_task(id: TaskId) -> bool {
     } else {
         false
     }
+}
+
+/// Mark the **current** task `Dead` from inside an exception handler, and say who it was.
+///
+/// The ring-3 fault path's counterpart to [`kill_task`], which refuses the current task —
+/// and refuses it by returning `false`, a value a diverging handler is likely to ignore.
+/// Ignoring it would leave the faulting task `Running`, so the next `schedule()` would
+/// re-queue it as `Ready` and resume it straight into the instruction that faulted.
+///
+/// Does not switch away: the caller does that with [`schedule`], after recording the fault.
+/// `schedule()` then sees a `Dead` current task, does not re-queue it, and leaves its stack
+/// for `cleanup_dead_tasks` to free once some other task is current.
+///
+/// # Panics
+///
+/// If the current task is the idle task. Idle never runs userspace, so reaching this from
+/// idle means the caller's "this fault came from userspace" predicate is wrong — and
+/// killing idle would leave `schedule()` with no fallback task.
+pub fn kill_current_from_exception() -> (TaskId, ProcessId) {
+    let mut guard = SCHEDULER.lock();
+    let sched = guard.as_mut().expect("Scheduler not initialized");
+    let id = sched.current_id;
+    assert!(id != sched.idle_id, "kill_current_from_exception: the idle task cannot fault from userspace");
+    let task = sched.tasks[id].as_mut().unwrap();
+    task.state = TaskState::Dead;
+    let pid = task.process_id;
+    // Not normally present — a running task is not queued — but removing it makes "a dead
+    // task is never in the ready queue" hold whatever path put it there.
+    sched.ready_queue.retain(|&t| t != id);
+    (id, pid)
+}
+
+/// The state of task `id`, or `None` once its slot has been reclaimed.
+///
+/// `None` means `cleanup_dead_tasks` has freed it, which happens only to `Dead` tasks — so
+/// for a task id that once existed, `None` is "dead and reaped". (Slot reuse would break
+/// that reading; `alloc_id`'s slot-reuse branch is unreachable as written, which Phase 9.3
+/// is to pin with a comment there.)
+pub fn task_state(id: TaskId) -> Option<TaskState> {
+    let guard = SCHEDULER.lock();
+    let sched = guard.as_ref().expect("Scheduler not initialized");
+    sched.tasks.get(id).and_then(|slot| slot.as_ref()).map(|t| t.state)
+}
+
+/// Whether task `id` is in the ready queue.
+#[cfg_attr(not(feature = "test"), allow(dead_code))] // read back by the suite
+pub fn is_queued(id: TaskId) -> bool {
+    let guard = SCHEDULER.lock();
+    let sched = guard.as_ref().expect("Scheduler not initialized");
+    sched.ready_queue.contains(&id)
 }
 
 /// Block the current task until `wake_task()` is called with its ID.
