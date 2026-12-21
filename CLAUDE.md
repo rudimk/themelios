@@ -159,6 +159,13 @@ When starting or completing a phase, update all three locations (this table, the
 | **11** | GPU support across clouds | Not started |
 | **12** | Production operations (observability, updates) | Not started |
 
+## Branches
+
+**Name new branches `rudimk/<topic>`, not `claude/<topic>`** (e.g.
+`rudimk/phase-9.2-fault-kill`). Each sub-phase is a fresh branch + PR off the latest
+`main`. Branches created before Phase 9.2 use the old `claude/` prefix; leave those names as
+they are rather than renaming history.
+
 ## Current Status — resume here
 
 _Single source of truth for "where are we / what's next". Update the relevant
