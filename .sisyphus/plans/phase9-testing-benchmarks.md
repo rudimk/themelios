@@ -315,6 +315,12 @@ already disagreed about what CI runs, inside the document asserting they must no
 fail; a deliberately truncated suite must fail on `RAN`. Lowering `SUITE_SIZE` must fail
 `cargo test -p xtask`.
 
+**Status: implemented (see the 9.1 PR for the mutation table).** Two deliberate departures
+from the text above, both recorded as D1–D2 under *Corrections found during
+implementation*: the `RAN` clause is checked against the existing `Results:` line and
+`RECOVERED` is deferred to 9.2 behind a tripwire; and the ratchet has a third bound,
+`SKIPPED` empty, without which it misses one of the two moves it is justified by.
+
 ### 9.2 — A ring-3 fault kills the task, not the node
 
 **Deliver:**
@@ -663,3 +669,26 @@ Single-CPU does not mean single-context.
   `arm64-shell-smoke`. "`isa-debug-exit` since Phase 1" is unverifiable — this repository's
   history begins at Phase 5.1. `copy_to_user_bounds_only` has **no caller**, so 8.6's
   "must not be deleted" note applies to one of the pair.
+
+## Corrections found during implementation
+
+Recorded here rather than folded into the sections above, for the same reason the v1
+corrections are: a reader should be able to see which claims survived contact with code.
+
+- **D1 (9.1).** Step (2) of the verdict chain parses `RAN:`/`RECOVERED:` lines that no
+  kernel prints until 9.2, while 9.1 is a no-kernel-change sub-phase. Resolved by splitting
+  the clause, not by tolerating absence. `RAN == TESTS.len()` is the same quantity as
+  `passed + failed == total - skipped - arch_only`, all of which the existing `Results:`
+  line carries, so 9.1 checks it there — cross-checked against the per-test lines and
+  against `SUITE_SIZE` read from the source. `RECOVERED` has no producer and no expected
+  value before 9.2, so 9.1 does not pretend to check it; instead the harness **fails** any
+  log containing `[test] RAN:` or `[test] RECOVERED:`, so the 9.2 change that first prints
+  one cannot go green without extending `check_suite_serial`.
+- **D2 (9.1).** The ratchet as specified (`SUITE_SIZE >= 55`, `ARCH_ONLY.len() <= 1`) does
+  not catch "gate a `TESTS` entry to x86_64 and list it in aarch64's `SKIPPED`" — neither
+  quantity changes. That is one of the two re-balancing moves the plan cites as the reason
+  the ratchet exists. Added `SKIPPED` empty on every `#[cfg]` arm; mutation-tested.
+- **D3 (9.1).** Not a plan error but found while writing it: in `xtask`'s test module the
+  doc comment of `both_arches_stage_the_same_smoke_elfs` had been split around
+  `no_phase8_test_was_retired_by_weakening_it`, so rustdoc attached the first half of one
+  test's explanation to the other. Rejoined.

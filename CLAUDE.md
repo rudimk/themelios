@@ -154,7 +154,7 @@ When starting or completing a phase, update all three locations (this table, the
 | **6** | Docker-compatible management API | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port (boot, memory, scheduler, shell) | Complete (ring-0 core; EL0/storage/net/containers deferred) |
 | **8** | aarch64 parity (EL0, storage, net, containers) | **Complete — parity reached** |
-| **9** | Testing and benchmarks | **In progress — plan v2, nothing implemented** |
+| **9** | Testing and benchmarks | **In progress — 9.1 done (harness verdict chain + ratchet)** |
 | **10** | Kubernetes worker node (full parity) | Not started |
 | **11** | GPU support across clouds | Not started |
 | **12** | Production operations (observability, updates) | Not started |
@@ -166,8 +166,26 @@ line when finishing a sub-phase. Detailed per-sub-phase checklists live in
 `.sisyphus/plans/` (tracked in git); the git commit history has the full
 narrative per commit._
 
+**Phase 9.1 — the harness can see: COMPLETE (xtask only, no kernel change).** Both
+`cmd_test` paths now decide a run in three steps, in order: (1) fail on any entry in
+`FATAL_SIGNATURES` — one list, renamed from `AARCH64_BOOT_FAILURES`, now also carrying
+amd64's `FATAL — halting CPU`; (2) fail unless the `Results:` line parses and adds up
+(`passed + failed + skipped + arch_only == total == SUITE_SIZE`, each count matched against
+the per-test lines, skips and arch-only within the ratchet, `failed == 0`); (3) only then
+honour exit code 3 / the PASS sentinel. amd64 captures serial to
+`target/amd64-test-serial.log` instead of inheriting stdout, and stops 2 s after a fatal
+signature instead of waiting out 180 s. **The `RAN:` clause landed against the existing
+`Results:` line (it is the same quantity); `RECOVERED:` is deferred to 9.2**, which owns
+its producer — and the harness *fails* any log containing `[test] RAN:` or
+`[test] RECOVERED:` until it is taught to check them, so 9.2 cannot forget. New `xtask`
+unit tests: the suite ratchet (`SUITE_SIZE >= 55`, every `SKIPPED` arm empty, every
+`ARCH_ONLY` arm `<= 1` — the skip bound is not in the plan, whose four-line version misses
+"move a test to `SKIPPED`"), every workflow `cargo xtask <cmd>` is in the new `COMMANDS`
+dispatch table, and every kernel self-test `[tag] … FAIL` literal is covered by a fatal
+signature. All mutation-tested; see the 9.1 PR.
+
 **Phase 9 — testing and benchmarks: IN PROGRESS. Plan v2 is written and reviewed;
-NOTHING is implemented.** Plan in `.sisyphus/plans/phase9-testing-benchmarks.md`, nine
+9.1 is implemented, 9.2 onward is not.** Plan in `.sisyphus/plans/phase9-testing-benchmarks.md`, nine
 sub-phases, after three adversarial review passes that returned REVISE unanimously and
 falsified **eleven v1 claims** — including both architecture predicates 9.1 was built on,
 the dependency arrow between the first two sub-phases, and the acceptance criterion of the
@@ -376,7 +394,8 @@ to `SKIPPED` — the kernel's `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assert
 about the source file rather than about execution. So Phase 8's result — 0 skipped, 1
 arch-only — is defended by nothing but the number appearing in a log that no gate parses.
 A four-line `xtask` ratchet (`SUITE_SIZE >= 55`, `ARCH_ONLY.len() <= 1`) would fix that
-and is Phase 9 work.
+and is Phase 9 work. **Done in 9.1** (`suite_ratchet_holds`), with a third bound — every
+`SKIPPED` arm empty — because the two named here do not catch a move to `SKIPPED`.
 
 **8.9 — the aarch64 Linux table: COMPLETE.** The ratchet moves **42 → 46 of 55** (9 skips
 left, 2 of them unretirable by porting); amd64 stays **55/55, 0 skipped**. Four skips

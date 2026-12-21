@@ -930,8 +930,42 @@ const SHELL_DRIVE: &[(&str, &str)] = &[
     ("ps", "No containers."),
 ];
 
-const AARCH64_BOOT_FAILURES: &[&str] = &[
+/// Serial-log signatures that fail a run **whatever else the log says** — step (1) of the
+/// verdict chain (see [`check_suite_serial`]), checked before the results line and before
+/// the exit code or PASS sentinel.
+///
+/// # One list, both architectures (Phase 9.1)
+///
+/// This was `FATAL_SIGNATURES` until 9.1, and the name described the problem: the
+/// amd64 harness held none of the serial stream (`-serial stdio` with an inherited stdout),
+/// so it could scan for nothing at all. A kernel that printed `FATAL — halting CPU` mid-run
+/// and then exited 3 — or a boot self-test that printed `FAIL` and let boot carry on — was
+/// green on amd64 by construction. Every entry below was added for aarch64; every one of
+/// them is now checked on amd64 too, because a diagnostic added for one architecture that
+/// is invisible on the other is the same hole as a diagnostic nobody scans for.
+///
+/// Entries that cannot occur on the architecture under test cost nothing — a substring
+/// search that never matches. Entries that *should* occur in a healthy run must never go
+/// here: the `=== CPU EXCEPTION ===` banner is printed by amd64's `#BP` path, which resumes
+/// and is exercised deliberately, so it is the `FATAL` line after it that is the signature.
+///
+/// # Keeping it complete
+///
+/// Every entry from `[selftest] paging` down to `[el0-ipc]` was added *after* a review found
+/// its self-test printing FAIL into a log no gate read (see the comments inline). So the
+/// unit test `every_kernel_fail_line_is_a_fatal_signature` now scans `kernel/src` for
+/// string literals shaped like a self-test verdict (`[tag] … FAIL`) and fails unless one of
+/// these entries is a substring of each. The next self-test's FAIL line has to be listed
+/// here before `cargo test -p xtask` goes green, rather than after a reviewer notices.
+const FATAL_SIGNATURES: &[&str] = &[
+    // Both architectures' panic handler (`kernel/src/main.rs`). On amd64 the handler then
+    // halts, so without this scan a panic surfaced only as a 180 s timeout reading "may be
+    // hung" — with the panic message sitting unread in a stream the harness never held.
     "KERNEL PANIC",
+    // amd64's unrecoverable-exception path (`arch/x86_64/idt.rs`): every vector but `#BP`.
+    // The line the aarch64 list had no reason to carry and the one Phase 9 most needs seen:
+    // until 9.2, a ring-3 fault on amd64 ends here.
+    "FATAL — halting CPU",
     "Phase 7.1 MMU/paging FAILED self-test",
     "[selftest] paging: FAIL",
     "Phase 7.2 FAILED self-test",
@@ -972,6 +1006,371 @@ const AARCH64_BOOT_FAILURES: &[&str] = &[
     "[boot] Phase 8.5b EL0 IPC round trip FAILED",
     "!!! aarch64 EXCEPTION !!!",
 ];
+
+// ---------------------------------------------------------------------------------------
+// The suite verdict chain (Phase 9.1)
+// ---------------------------------------------------------------------------------------
+//
+// Both `cmd_test` paths decide a run in the same three steps, in this order:
+//
+//   1. **Fail on any [`FATAL_SIGNATURES`] entry** in the serial log, whatever follows it.
+//   2. **Fail unless the `Results:` line parses and is internally consistent** — see
+//      [`parse_results_line`] and [`check_suite_serial`].
+//   3. **Only then** honour the architecture's own verdict: exit code 3 on amd64, the PASS
+//      sentinel plus a PSCI exit on aarch64.
+//
+// Before 9.1 the amd64 harness had only step (3). It inherited QEMU's stdout, so it never
+// held a byte of the serial stream, and its whole verdict was one trit: exit 3, exit 1, or
+// timeout. "Died mid-suite" and "a test failed" were the same exit code, a panic was a
+// timeout, and a boot self-test that printed FAIL was invisible. aarch64 had steps (1) and
+// (3) but nothing read the results line on either architecture — `Results: N passed` was a
+// number asserting a claim to no reader.
+//
+// # Why the results line, and not the plan's `RAN:`/`RECOVERED:` lines (yet)
+//
+// The plan's step (2) parses `[test] RAN: <n> RECOVERED: <m>`, which 9.2 adds to the
+// kernel along with the fault-recovery counter `RECOVERED` counts. 9.1 is a no-kernel-change
+// sub-phase, so those lines do not exist yet, and there were two ways to land the clause:
+//
+// * **RAN is landed now, against the line that already exists.** `RAN == TESTS.len()` is
+//   exactly `passed + failed == total - skipped - arch_only`, and every one of those numbers
+//   is on the `Results:` line `run_tests` has printed since Phase 7.4. So the property the
+//   clause exists for — a truncated suite cannot pass — is checkable today, with every count
+//   cross-checked against the per-test `[PASS]`/`[FAIL]`/`[SKIP]`/`[ARCH]` lines.
+// * **RECOVERED is deferred to 9.2**, deliberately rather than half-done. It has no producer
+//   and no expected value until 9.2 defines the fault class's expected total. Printing
+//   `RECOVERED: 0` from a 9.1 kernel change would be a number asserting nothing — the exact
+//   pattern this phase exists to stop — and a "tolerant" parser that accepted its absence
+//   would be a check that cannot fail.
+//
+// What stops the deferral being forgotten is mechanical: [`check_suite_serial`] **fails** a
+// log that contains a `[test] RAN:` or `[test] RECOVERED:` line, saying the harness does not
+// check it yet. So the 9.2 kernel change that first prints one cannot go green until this
+// parser is extended to read it.
+
+/// What `run_tests` reports on its `Results:` line.
+///
+/// Every field is cross-checked by [`check_suite_serial`] against the per-test lines; the
+/// struct exists so the verdict can be printed as counts rather than as a bare "passed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SuiteResults {
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    arch_only: usize,
+    total: usize,
+}
+
+impl SuiteResults {
+    /// Number of tests that actually executed — the plan's `RAN`.
+    fn ran(&self) -> usize {
+        self.passed + self.failed
+    }
+
+    /// One-line human summary for the harness's verdict message.
+    fn summary(&self) -> String {
+        format!(
+            "{} ran ({} passed, {} failed), {} skipped, {} arch-only, {} total",
+            self.ran(),
+            self.passed,
+            self.failed,
+            self.skipped,
+            self.arch_only,
+            self.total
+        )
+    }
+}
+
+/// Why a serial log failed steps (1) or (2) of the verdict chain.
+#[derive(Debug, PartialEq, Eq)]
+enum SuiteSerialError {
+    /// Step (1): the log contains this [`FATAL_SIGNATURES`] entry.
+    Fatal(&'static str),
+    /// No `Results:` line at all: the suite never reached its end. Callers turn this into
+    /// their own architecture's diagnosis (hang, died mid-suite, QEMU never started),
+    /// because only they know whether and how QEMU exited.
+    NoResults,
+    /// A `Results:` line exists but does not add up, or disagrees with the per-test lines,
+    /// the source's `SUITE_SIZE`, or the ratchet.
+    Inconsistent(String),
+    /// The suite ran to completion and reported this many failures.
+    TestsFailed(usize),
+}
+
+impl std::fmt::Display for SuiteSerialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SuiteSerialError::Fatal(sig) => write!(
+                f,
+                "the kernel printed '{sig}' (see the serial log above). This fails the run \
+                 whatever follows it: the test tables may all have passed, but a boot \
+                 self-test, a panic or a fatal exception is a separate gate and this one is red."
+            ),
+            SuiteSerialError::NoResults => write!(
+                f,
+                "no `Results:` line in the serial log — the suite did not reach its end."
+            ),
+            SuiteSerialError::Inconsistent(why) => write!(f, "{why}"),
+            SuiteSerialError::TestsFailed(n) => {
+                write!(f, "{n} test(s) FAILED — see the [FAIL] lines above.")
+            }
+        }
+    }
+}
+
+/// Smallest `SUITE_SIZE` the source may declare — the Phase 8 result.
+///
+/// The kernel's own `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assertion **re-balances**:
+/// lower `SUITE_SIZE` along with `TESTS` and it still holds. Raising this is how a phase
+/// that adds tests locks them in; lowering it needs a reason in the commit that does it.
+const RATCHET_MIN_SUITE_SIZE: usize = 55;
+
+/// Most entries either `SKIPPED` list may hold. Zero since 8.10 reached parity.
+///
+/// Not in the plan's four-line ratchet, which bounded only `SUITE_SIZE` and `ARCH_ONLY` —
+/// and so would not have caught one of the two re-balancing moves it was justified by:
+/// gate a `TESTS` entry to x86_64 and list it in aarch64's `SKIPPED`, and `SUITE_SIZE` and
+/// `ARCH_ONLY` are both untouched. This bound is what catches that.
+const RATCHET_MAX_SKIPPED: usize = 0;
+
+/// Most entries either `ARCH_ONLY` list may hold: `test_pci_scan` on aarch64, and nothing
+/// else. A second entry is a test retired by recategorising it, which needs the same
+/// argument 8.10 made for the first.
+const RATCHET_MAX_ARCH_ONLY: usize = 1;
+
+/// Parse `run_tests`' results line.
+///
+/// The kernel prints exactly
+/// `  Results: {p} passed, {f} failed, {s} skipped, {a} arch-only, {t} total`.
+/// Strict on purpose: the five fields must appear in that order with those words, or this
+/// returns `None` and the caller reports drift — a parser that skipped what it did not
+/// recognise would turn a renamed field into a silently unchecked one.
+fn parse_results_line(line: &str) -> Option<SuiteResults> {
+    let rest = line.trim().strip_prefix("Results: ")?;
+    let mut fields = rest.split(", ");
+    let mut next = |word: &str| -> Option<usize> {
+        let (n, w) = fields.next()?.split_once(' ')?;
+        if w != word {
+            return None;
+        }
+        n.parse().ok()
+    };
+    let results = SuiteResults {
+        passed: next("passed")?,
+        failed: next("failed")?,
+        skipped: next("skipped")?,
+        arch_only: next("arch-only")?,
+        total: next("total")?,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(results)
+}
+
+/// Steps (1) and (2) of the verdict chain, shared by both harness paths.
+///
+/// Returns the parsed results only if **all** of these hold:
+///
+/// * no [`FATAL_SIGNATURES`] entry appears anywhere in the log;
+/// * there is exactly one `Results:` line and it parses;
+/// * `total` equals `SUITE_SIZE` as declared in `test_runner.rs`, so the run is of the
+///   suite the source describes rather than of whatever the binary was built from;
+/// * `passed + failed + skipped + arch_only == total` — i.e. `RAN == TESTS.len()`, which
+///   is what makes a truncated suite fail even though it still exits 3;
+/// * each count matches the number of `[PASS] test_`, `[FAIL] test_`, `[SKIP] test_` and
+///   `[ARCH] test_` lines, so the summary cannot claim tests the log never shows;
+/// * `skipped` and `arch_only` are within the ratchet — the execution-level twin of the
+///   source-level unit test, since the source could be right and the build stale;
+/// * `failed == 0`;
+/// * no `[test] RAN:` / `[test] RECOVERED:` line is present — the 9.2 tripwire described
+///   above the [`SuiteResults`] definition.
+fn check_suite_serial(serial: &str, suite_size: usize) -> Result<SuiteResults, SuiteSerialError> {
+    // Step (1).
+    if let Some(sig) = FATAL_SIGNATURES.iter().find(|s| serial.contains(**s)) {
+        return Err(SuiteSerialError::Fatal(sig));
+    }
+
+    // Step (2).
+    for unchecked in ["[test] RAN:", "[test] RECOVERED:"] {
+        if serial.contains(unchecked) {
+            return Err(SuiteSerialError::Inconsistent(format!(
+                "the kernel prints '{unchecked}' but the harness does not check it yet. \
+                 That line is M1(c) of the Phase 9 plan and M1(d) is this parser reading \
+                 it: extend `check_suite_serial` in the same change, or the number is \
+                 asserted to no reader."
+            )));
+        }
+    }
+
+    let results_lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Results: "))
+        .collect();
+    let line = match results_lines.as_slice() {
+        [] => return Err(SuiteSerialError::NoResults),
+        [one] => *one,
+        many => {
+            return Err(SuiteSerialError::Inconsistent(format!(
+                "{} `Results:` lines in one run — the suite ran more than once, or the \
+                 format is ambiguous",
+                many.len()
+            )))
+        }
+    };
+    let r = parse_results_line(line).ok_or_else(|| {
+        SuiteSerialError::Inconsistent(format!(
+            "could not parse the results line {:?} — `run_tests`' output format and \
+             `parse_results_line` have drifted apart",
+            line.trim()
+        ))
+    })?;
+
+    let bad = |why: String| Err(SuiteSerialError::Inconsistent(why));
+
+    if r.total != suite_size {
+        return bad(format!(
+            "the run reports {} total tests but `SUITE_SIZE` in test_runner.rs is {suite_size} \
+             — the binary under test was not built from this source",
+            r.total
+        ));
+    }
+    if r.ran() + r.skipped + r.arch_only != r.total {
+        return bad(format!(
+            "only {} of {} tests ran ({} skipped, {} arch-only, so {} should have) — the \
+             suite was truncated, even if the exit code says otherwise",
+            r.ran(),
+            r.total,
+            r.skipped,
+            r.arch_only,
+            r.total.saturating_sub(r.skipped).saturating_sub(r.arch_only)
+        ));
+    }
+    for (marker, claimed) in [
+        ("[PASS] test_", r.passed),
+        ("[FAIL] test_", r.failed),
+        ("[SKIP] test_", r.skipped),
+        ("[ARCH] test_", r.arch_only),
+    ] {
+        let seen = serial.matches(marker).count();
+        if seen != claimed {
+            return bad(format!(
+                "the results line claims {claimed} for {marker:?} but the log shows {seen} \
+                 such lines — the summary and the per-test report disagree"
+            ));
+        }
+    }
+    if r.skipped > RATCHET_MAX_SKIPPED {
+        return bad(format!(
+            "{} tests were skipped; the ratchet allows {RATCHET_MAX_SKIPPED} (parity was \
+             reached in 8.10 — a new skip is a retired test)",
+            r.skipped
+        ));
+    }
+    if r.arch_only > RATCHET_MAX_ARCH_ONLY {
+        return bad(format!(
+            "{} tests are arch-only; the ratchet allows {RATCHET_MAX_ARCH_ONLY}",
+            r.arch_only
+        ));
+    }
+    if r.failed > 0 {
+        return Err(SuiteSerialError::TestsFailed(r.failed));
+    }
+    Ok(r)
+}
+
+/// Path of the kernel's test tables, relative to the workspace root.
+const TEST_RUNNER_RS: &str = "kernel/src/test_runner.rs";
+
+/// `src` with `//` comments removed, line by line.
+///
+/// Good enough for `test_runner.rs`, where no string literal in the parsed regions contains
+/// `//`; the parsers below would rather miss prose than count a struct name mentioned in it.
+fn strip_line_comments(src: &str) -> String {
+    src.lines()
+        .map(|l| match l.find("//") {
+            Some(i) => &l[..i],
+            None => l,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The value of `const SUITE_SIZE: usize = N;` in `test_runner.rs`, or `None` if the
+/// declaration is missing, duplicated or not a literal.
+///
+/// Duplicated is `None` rather than "the first": two declarations would mean per-arch
+/// suite sizes, which is a design change this parser should be updated for, not guess at.
+fn parse_suite_size(src: &str) -> Option<usize> {
+    let stripped = strip_line_comments(src);
+    let mut found = stripped
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("const SUITE_SIZE: usize = "))
+        .map(|rest| rest.trim_end_matches(';').trim().parse::<usize>());
+    let first = found.next()?.ok()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Entry counts of every `static <name>: &[<ty>] = &[ … ];` in `src`, one per declaration
+/// (there is one per `#[cfg]` arm), counting `<ty> {` constructors inside the brackets.
+///
+/// Returns an empty `Vec` if no such static exists, which the ratchet treats as a failure:
+/// a table that is renamed or restructured must take this parser with it, not slip out
+/// from under it.
+#[cfg(test)]
+fn count_static_entries(src: &str, name: &str, ty: &str) -> Vec<usize> {
+    let stripped = strip_line_comments(src);
+    let decl = format!("static {name}: &[{ty}] = &[");
+    let ctor = format!("{ty} {{");
+    let mut counts = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(i) = stripped[cursor..].find(&decl) {
+        let body_start = cursor + i + decl.len();
+        // The array closes at the first `];` — entries are struct literals, which close
+        // with `},` and never contain `];`.
+        let body_end = match stripped[body_start..].find("];") {
+            Some(j) => body_start + j,
+            None => return Vec::new(),
+        };
+        counts.push(stripped[body_start..body_end].matches(&ctor).count());
+        cursor = body_end;
+    }
+    counts
+}
+
+/// Read `SUITE_SIZE` out of the source for [`check_suite_serial`], or stop the harness.
+///
+/// Failing here rather than skipping the check: a harness that could not determine the
+/// suite size and carried on would be exactly the unread-number problem 9.1 removes.
+fn suite_size_or_exit(root: &Path) -> usize {
+    let path = root.join(TEST_RUNNER_RS);
+    let src = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    match parse_suite_size(&src) {
+        // The ratchet, applied where the run is judged as well as in `cargo test -p xtask`:
+        // a contributor who runs only the suite should hear about a lowered suite too.
+        Some(n) if n < RATCHET_MIN_SUITE_SIZE => {
+            eprintln!(
+                "test_runner.rs declares SUITE_SIZE = {n}, below the ratchet's \
+                 {RATCHET_MIN_SUITE_SIZE}. Tests are not retired by shrinking the suite; \
+                 see RATCHET_MIN_SUITE_SIZE in xtask."
+            );
+            process::exit(1);
+        }
+        Some(n) => n,
+        None => {
+            eprintln!(
+                "could not find a single `const SUITE_SIZE: usize = N;` in {} — the \
+                 harness cannot check the run's results line without it",
+                path.display()
+            );
+            process::exit(1);
+        }
+    }
+}
 
 /// `cargo xtask test --arch aarch64` — run the kernel suite on QEMU `virt`.
 ///
@@ -1177,46 +1576,66 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
     let serial = fs::read_to_string(&serial_log).unwrap_or_default();
     println!("--- aarch64 serial output ---\n{serial}\n-----------------------------");
 
-    // Order matters: check for the failure sentinel first. A run that prints FAIL has
-    // reported its own verdict, and that is more specific than anything inferred.
-    if serial.contains(FAIL) {
-        eprintln!("aarch64 suite FAILED — see the [FAIL] lines above.");
-        process::exit(1);
-    }
-
-    // Boot self-test failures, checked **before** honouring the PASS sentinel.
+    // The verdict chain (Phase 9.1), shared with the amd64 path — see
+    // [`check_suite_serial`]. Steps (1) fatal signatures and (2) the results line are
+    // decided there; only a log that clears both reaches step (3), the PASS sentinel and
+    // the PSCI exit, below.
     //
-    // The suite and the boot self-tests are independent gates: `run_tests` reports only on
-    // the tests in its own tables, and a boot self-test that fails merely prints and lets
-    // boot continue. So a kernel with a broken EL0 round trip reached `[test] RESULT: ALL
-    // TESTS PASSED` and this function exited 0 — observed during 8.4c, where mutating a
-    // syscall-frame accessor produced two `[selftest] el0: FAIL` lines and a passing suite.
-    // The smoke job scanned for these already; this path did not, which meant the command
-    // a contributor actually runs was the weaker of the two.
-    if let Some(sig) = AARCH64_BOOT_FAILURES
-        .iter()
-        .find(|f| serial.contains(**f))
-    {
-        eprintln!(
-            "aarch64 suite FAILED: kernel reported '{sig}' during boot. The test tables may \
-             all have passed — a boot self-test is a separate gate and this one is red."
-        );
-        process::exit(1);
-    }
-
-    if serial.contains(PASS) {
-        if !exited {
-            // The suite passed but PSCI did not stop the machine. Worth saying out
-            // loud: the tests are fine and the shutdown path is not.
-            eprintln!(
-                "aarch64 suite passed, but QEMU did not exit within {}s — PSCI \
-                 SYSTEM_OFF appears not to have taken effect.",
-                deadline.as_secs()
-            );
+    // Step (1) is what the old "boot self-test failures, checked before honouring the PASS
+    // sentinel" block here did, and why it exists has not changed: the suite and the boot
+    // self-tests are independent gates. `run_tests` reports only on its own tables, and a
+    // boot self-test that fails merely prints and lets boot continue — so a kernel with a
+    // broken EL0 round trip reached `[test] RESULT: ALL TESTS PASSED` and this function
+    // exited 0, observed during 8.4c, where mutating a syscall-frame accessor produced two
+    // `[selftest] el0: FAIL` lines and a passing suite.
+    //
+    // The FAIL sentinel used to be checked first, as "more specific than anything
+    // inferred". It is subsumed: a run with failures has a results line with `failed > 0`,
+    // which step (2) reports with the count, and a fatal signature is more specific still.
+    let suite_size = suite_size_or_exit(root);
+    match check_suite_serial(&serial, suite_size) {
+        Ok(results) => {
+            if !serial.contains(PASS) {
+                eprintln!(
+                    "aarch64 suite FAILED: the results line reports {} — but the PASS \
+                     sentinel '{PASS}' is missing. The kernel's two reports of one verdict \
+                     disagree, which is a bug in `run_tests` or in this parser.",
+                    results.summary()
+                );
+                process::exit(1);
+            }
+            if !exited {
+                // The suite passed but PSCI did not stop the machine. Worth saying out
+                // loud: the tests are fine and the shutdown path is not.
+                eprintln!(
+                    "aarch64 suite passed, but QEMU did not exit within {}s — PSCI \
+                     SYSTEM_OFF appears not to have taken effect.",
+                    deadline.as_secs()
+                );
+                process::exit(1);
+            }
+            println!("aarch64 suite passed: {}.", results.summary());
+            return;
+        }
+        Err(SuiteSerialError::NoResults) => {
+            // No results line: the suite did not reach its end. Fall through to the
+            // diagnostics below, which work out *why* from QEMU's state and the log's
+            // growth. A sentinel without a results line cannot happen — `run_tests` prints
+            // them in that order — so if one is present the reporting format has drifted
+            // from the parser, and saying so beats a misleading "died mid-suite".
+            if serial.contains(PASS) || serial.contains(FAIL) {
+                eprintln!(
+                    "aarch64 suite FAILED: a RESULT sentinel is present but no parseable \
+                     `Results:` line precedes it. `run_tests`' output format and \
+                     `parse_results_line` have drifted apart."
+                );
+                process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("aarch64 suite FAILED: {e}");
             process::exit(1);
         }
-        println!("aarch64 suite passed.");
-        return;
     }
     if exited && serial.trim().is_empty() {
         // **QEMU never ran the kernel at all** (8.10). Distinguished from the branch below
@@ -2217,7 +2636,7 @@ fn cmd_arm64_gicv3_smoke(_args: &[String]) {
 
     // A clean stop is only half of it. The whole reason this exists is that the machine
     // used to *abort*; if it still aborts, detecting is not what happened.
-    if let Some(bad) = AARCH64_BOOT_FAILURES
+    if let Some(bad) = FATAL_SIGNATURES
         .iter()
         .find(|f| serial.contains(**f))
     {
@@ -2278,8 +2697,8 @@ fn await_aarch64_banner(
     const MARKER: &str = "ThemeliOS debug shell";
 
     // Failure signatures, checked before the marker on every poll. Shared with
-    // `cmd_test_aarch64` — see `AARCH64_BOOT_FAILURES`.
-    const FAILURES: &[&str] = AARCH64_BOOT_FAILURES;
+    // `cmd_test_aarch64` — see `FATAL_SIGNATURES`.
+    const FAILURES: &[&str] = FATAL_SIGNATURES;
 
     // Connect to QEMU's serial socket. It is created with `server=on,wait=off`, so the
     // listener may not exist for a moment after spawn.
@@ -2932,7 +3351,7 @@ fn cmd_run(args: &[String]) {
     }
 }
 
-/// Build the kernel with test feature, boot in QEMU, and check exit code.
+/// Build the kernel with test feature, boot in QEMU, and decide the run.
 ///
 /// Builds the kernel with `--features test`, which makes `kmain` run the
 /// test harness instead of the interactive shell. QEMU is launched with
@@ -2942,7 +3361,12 @@ fn cmd_run(args: &[String]) {
 /// - QEMU exit code `1` (kernel wrote `0x00`) → some test failed
 /// - Timeout (see `timeout_secs` below) → kernel hung or panicked
 ///
-/// Serial output is captured and printed on failure or timeout.
+/// **That exit code is step (3) of the verdict, not the whole of it (Phase 9.1).** The
+/// serial log is captured to `target/amd64-test-serial.log` and printed, and a run passes
+/// only if it also clears steps (1) and (2) in [`check_suite_serial`]: no fatal signature,
+/// and a results line that adds up. The doc line this replaces said "serial output is
+/// captured and printed on failure or timeout"; it was not — it went to the terminal and
+/// the harness never read it.
 fn cmd_test(args: &[String]) {
     let opts = parse_options(args);
     let target = resolve_target(&opts.arch);
@@ -3022,7 +3446,6 @@ fn cmd_test(args: &[String]) {
             "-M", "q35",
             "-m", "256M",
             "-cdrom", iso_path.to_str().unwrap(),
-            "-serial", "stdio",
             "-display", "none",
             "-no-reboot",
             // isa-debug-exit: writing to port 0xf4 causes QEMU to exit
@@ -3059,6 +3482,20 @@ fn cmd_test(args: &[String]) {
     // connection. It retries until the guest is listening, then stops.
     spawn_tcp_test_peer(timeout_secs);
 
+    // **Serial goes to a file the harness reads, not to the terminal (Phase 9.1).**
+    //
+    // This was `-serial stdio` with QEMU's stdout inherited, so the serial stream went
+    // straight to the terminal and the harness never held a byte of it. Its whole verdict
+    // was QEMU's exit code — 3, 1, or a timeout — which cannot tell "a test failed" from
+    // "the kernel died mid-suite" (both 1), reports a panic as "may be hung" after 180 s,
+    // and cannot see a boot self-test's FAIL line at all. The aarch64 path has captured
+    // to a file since 7.4 for the same reason; this is that, so both paths can share one
+    // verdict chain (`check_suite_serial`).
+    let serial_log = root.join("target/amd64-test-serial.log");
+    let _ = fs::remove_file(&serial_log);
+    cmd.arg("-serial").arg(format!("file:{}", serial_log.display()));
+    println!("Serial output: {} (tail -f it to follow the run)\n", serial_log.display());
+
     let child = cmd
         .stdout(process::Stdio::inherit())
         .stderr(process::Stdio::inherit())
@@ -3073,43 +3510,95 @@ fn cmd_test(args: &[String]) {
         }
     };
 
-    // Wait for QEMU with a timeout
-    let start = std::time::Instant::now();
-    loop {
+    // Wait for QEMU with a timeout.
+    //
+    // Also stop early on a fatal signature. amd64's fatal paths (`FATAL — halting CPU`,
+    // the panic handler) halt the CPU with interrupts masked rather than exiting QEMU, so
+    // without this a panic costs the full 180 s budget before the harness says anything.
+    // The verdict does not depend on stopping early — the same signature fails the run in
+    // step (1) either way — only the wait does. A short grace period lets the rest of the
+    // diagnostic (the panic message, `CR2`, the PF flags) reach the file first.
+    let start = Instant::now();
+    let deadline = Duration::from_secs(timeout_secs);
+    let mut fatal_seen_at: Option<Instant> = None;
+    let exit_code: Option<i32> = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                // QEMU exited. Check the exit code.
-                // isa-debug-exit: writing 0x01 → exit code 3 (success)
-                //                 writing 0x00 → exit code 1 (failure)
-                let code = status.code().unwrap_or(-1);
-                println!();
-                if code == 3 {
-                    println!("All tests passed.");
-                    process::exit(0);
-                } else if code == 1 {
-                    eprintln!("Some tests FAILED (QEMU exit code {code}).");
-                    process::exit(1);
-                } else {
-                    eprintln!("QEMU exited with unexpected code {code}.");
-                    eprintln!("The kernel may have panicked or triple-faulted.");
-                    process::exit(1);
-                }
-            }
+            Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
             Ok(None) => {
-                // Still running — check timeout
-                if start.elapsed().as_secs() >= timeout_secs {
-                    eprintln!("\nTest TIMEOUT after {timeout_secs} seconds.");
-                    eprintln!("The kernel may be hung or in an infinite loop.");
+                if fatal_seen_at.is_none() {
+                    let so_far = fs::read_to_string(&serial_log).unwrap_or_default();
+                    if FATAL_SIGNATURES.iter().any(|sig| so_far.contains(sig)) {
+                        fatal_seen_at = Some(Instant::now());
+                    }
+                }
+                let grace_over = fatal_seen_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+                if grace_over || start.elapsed() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    process::exit(1);
+                    break None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(100));
             }
             Err(e) => {
                 eprintln!("Error waiting for QEMU: {e}");
                 process::exit(1);
             }
+        }
+    };
+
+    let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+    println!("--- amd64 serial output ---\n{serial}\n---------------------------");
+
+    // Steps (1) and (2) of the verdict chain, shared with aarch64.
+    let suite_size = suite_size_or_exit(&root);
+    let results = match check_suite_serial(&serial, suite_size) {
+        Ok(r) => r,
+        Err(SuiteSerialError::NoResults) => {
+            // The suite did not reach its end. Say what QEMU did, which is the one thing
+            // only this path knows.
+            match exit_code {
+                None => eprintln!(
+                    "amd64 suite FAILED: no results line and no exit within {timeout_secs}s \
+                     — the kernel hung. The last line of the log above is where it stopped."
+                ),
+                Some(code) if serial.trim().is_empty() => eprintln!(
+                    "amd64 suite FAILED: QEMU exited with code {code} without producing any \
+                     serial output, so the kernel never ran. Read QEMU's own stderr above."
+                ),
+                Some(code) => eprintln!(
+                    "amd64 suite FAILED: QEMU exited with code {code} before the results line \
+                     — the kernel died partway through the suite (triple fault or reset; \
+                     look at the end of the log above)."
+                ),
+            }
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("amd64 suite FAILED: {e}");
+            process::exit(1);
+        }
+    };
+
+    // Step (3): only a log that cleared both of the above gets its exit code honoured.
+    // isa-debug-exit: the kernel writes 0x01 → QEMU exits (0x01 << 1) | 1 = 3.
+    match exit_code {
+        Some(3) => println!("amd64 suite passed: {}.", results.summary()),
+        Some(code) => {
+            eprintln!(
+                "amd64 suite FAILED: the results line reports {} — but QEMU exited with \
+                 code {code}, not 3. The kernel's two reports of one verdict disagree.",
+                results.summary()
+            );
+            process::exit(1);
+        }
+        None => {
+            eprintln!(
+                "amd64 suite FAILED: the results line reports {} — but QEMU did not exit \
+                 within {timeout_secs}s, so the isa-debug-exit write did not take effect.",
+                results.summary()
+            );
+            process::exit(1);
         }
     }
 }
@@ -3516,17 +4005,6 @@ mod tests {
         }
     }
 
-    /// Both architectures stage the same six smoke ELFs, as of Phase 8.9.
-    ///
-    /// This test is the inverse of the one it replaces. Until 8.9 it asserted that the five
-    /// Linux-personality crates stayed *off* the aarch64 list, because adding one before
-    /// the aarch64 Linux table existed would build a binary whose syscalls the kernel
-    /// cannot service — surfacing as an unhandled exception from EL0 rather than as
-    /// anything naming the cause. 8.9 built that table and their `_start` routines, so the
-    /// property worth holding now is that the two lists do not diverge again. These crates
-    /// back six tests counted in the aarch64 ratchet — four retired in 8.9, two waiting on
-    /// 8.10 — and a crate quietly dropped from one list would not fail to build: the kernel
-    /// would embed a blob for the other architecture, or a test would pass by never running
     /// No test retired during Phase 8 may have been retired by *weakening* it.
     ///
     /// # The loophole this closes, and why the rule is narrower than the plan's
@@ -3615,6 +4093,17 @@ mod tests {
         );
     }
 
+    /// Both architectures stage the same six smoke ELFs, as of Phase 8.9.
+    ///
+    /// This test is the inverse of the one it replaces. Until 8.9 it asserted that the five
+    /// Linux-personality crates stayed *off* the aarch64 list, because adding one before
+    /// the aarch64 Linux table existed would build a binary whose syscalls the kernel
+    /// cannot service — surfacing as an unhandled exception from EL0 rather than as
+    /// anything naming the cause. 8.9 built that table and their `_start` routines, so the
+    /// property worth holding now is that the two lists do not diverge again. These crates
+    /// back six tests counted in the aarch64 ratchet — four retired in 8.9, two waiting on
+    /// 8.10 — and a crate quietly dropped from one list would not fail to build: the kernel
+    /// would embed a blob for the other architecture, or a test would pass by never running
     /// its payload. Asserting list *equality* rather than membership is the point.
     #[test]
     fn both_arches_stage_the_same_smoke_elfs() {
@@ -3632,6 +4121,346 @@ mod tests {
             assert!(arm.contains(&name), "{name} missing from SERVER_ELFS_ARM64");
         }
         assert_eq!(x86.len(), arm.len(), "the two smoke-ELF lists have diverged");
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Phase 9.1 — the suite ratchet, the workflow-command check, and the verdict chain
+    // -----------------------------------------------------------------------------------
+
+    fn repo_file(rel: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(rel);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// **The ratchet that defends Phase 8's result** — 55 tests, 0 skipped, at most one
+    /// arch-only — read out of `test_runner.rs` itself.
+    ///
+    /// The kernel already asserts `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` before any
+    /// test runs, and that assertion **re-balances**: lower `SUITE_SIZE` along with a
+    /// deleted `TESTS` entry, or gate an entry to x86_64 and list it in aarch64's `SKIPPED`,
+    /// and it still holds. It is a statement about the source file's arithmetic, not about
+    /// what executes. So nothing defended "0 skipped, 1 arch-only" except that number
+    /// appearing in a CI log no gate parsed.
+    ///
+    /// The plan specified `SUITE_SIZE >= 55` and `ARCH_ONLY.len() <= 1`. The skip bound is
+    /// added because those two alone miss the second re-balancing move above: moving a test
+    /// to `SKIPPED` changes neither. (`check_suite_serial` applies the same three bounds to
+    /// the run's own results line, since source and binary can disagree.)
+    ///
+    /// Every `#[cfg]` arm is counted separately — each table is declared once per
+    /// architecture — and an empty result is a failure, so renaming a table cannot make
+    /// this vacuous.
+    #[test]
+    fn suite_ratchet_holds() {
+        let src = repo_file(super::TEST_RUNNER_RS);
+
+        let size = super::parse_suite_size(&src)
+            .expect("one `const SUITE_SIZE: usize = N;` in test_runner.rs");
+        assert!(
+            size >= super::RATCHET_MIN_SUITE_SIZE,
+            "SUITE_SIZE is {size}, below the ratchet's {}. The kernel's own size assertion \
+             re-balances when SUITE_SIZE is lowered with TESTS, so this is the only thing \
+             that notices a test being retired this way. If a test genuinely has to go, \
+             lower RATCHET_MIN_SUITE_SIZE in the same commit and say why.",
+            super::RATCHET_MIN_SUITE_SIZE
+        );
+
+        let skipped = super::count_static_entries(&src, "SKIPPED", "SkippedTest");
+        assert!(!skipped.is_empty(), "no `static SKIPPED: &[SkippedTest]` found to check");
+        // Bound through a local rather than the const: with the const at 0, clippy rejects
+        // `<=` as an always-false comparison, and `== 0` would stop reading as a bound the
+        // day the constant is raised.
+        let max_skipped = super::RATCHET_MAX_SKIPPED;
+        for n in &skipped {
+            assert!(
+                *n <= max_skipped,
+                "a SKIPPED table has {n} entries; the ratchet allows {} (counts per cfg arm: \
+                 {skipped:?}). Parity was reached in 8.10 — a new skip is a retired test.",
+                super::RATCHET_MAX_SKIPPED
+            );
+        }
+
+        let arch_only = super::count_static_entries(&src, "ARCH_ONLY", "ArchOnlyTest");
+        assert!(!arch_only.is_empty(), "no `static ARCH_ONLY: &[ArchOnlyTest]` found to check");
+        for n in &arch_only {
+            assert!(
+                *n <= super::RATCHET_MAX_ARCH_ONLY,
+                "an ARCH_ONLY table has {n} entries; the ratchet allows {} (counts per cfg \
+                 arm: {arch_only:?})",
+                super::RATCHET_MAX_ARCH_ONLY
+            );
+        }
+        // Pin what the parser actually saw today, so a parser that silently stops finding
+        // entries is caught too: two declarations of each, one arm per architecture, and
+        // aarch64's single `test_pci_scan`.
+        assert_eq!(skipped, vec![0, 0], "SKIPPED per cfg arm");
+        assert_eq!(arch_only, vec![1, 0], "ARCH_ONLY per cfg arm");
+    }
+
+    /// The source parsers count what they claim to, on inputs small enough to read.
+    ///
+    /// `suite_ratchet_holds` pins today's counts, which proves the parsers agree with the
+    /// real file once. This proves they *move*: an added entry is counted, a commented-out
+    /// one is not, and a duplicated `SUITE_SIZE` is rejected rather than first-one-wins.
+    #[test]
+    fn ratchet_parsers_count_what_they_claim() {
+        let src = "\
+            static SKIPPED: &[SkippedTest] = &[\n\
+                // SkippedTest { name: \"in_a_comment\", why: \"\" },\n\
+                SkippedTest { name: \"a\", why: \"x\" },\n\
+                SkippedTest {\n name: \"b\",\n why: \"y\",\n },\n\
+            ];\n\
+            static SKIPPED: &[SkippedTest] = &[];\n\
+            const SUITE_SIZE: usize = 54;\n";
+        assert_eq!(super::count_static_entries(src, "SKIPPED", "SkippedTest"), vec![2, 0]);
+        assert_eq!(super::count_static_entries(src, "ARCH_ONLY", "ArchOnlyTest"), Vec::<usize>::new());
+        assert_eq!(super::parse_suite_size(src), Some(54));
+        assert_eq!(
+            super::parse_suite_size("const SUITE_SIZE: usize = 55;\nconst SUITE_SIZE: usize = 56;\n"),
+            None
+        );
+        assert_eq!(super::parse_suite_size("// const SUITE_SIZE: usize = 55;\n"), None);
+    }
+
+    /// Every `cargo xtask <cmd>` in `.github/workflows/*.yml` is a command `COMMANDS`
+    /// dispatches — invariant 7 of the Phase 9 plan in mechanical form.
+    ///
+    /// 8.6 landed a workflow step invoking `arm64-fs-smoke` on `main` ahead of the code that
+    /// defined it, and `main` was red for two runs: `xtask` exits 1 on an unknown command and
+    /// CI reports only that the step failed. And the workflow and the plan have already
+    /// disagreed about what CI runs — `build.yml` invokes `arm64-fs-smoke`, plan v1's CI
+    /// table said `arm64-shell-smoke`, and it works only because of the alias in
+    /// `COMMANDS`. This test makes that alias load-bearing in a way a reader can see:
+    /// delete it and this fails naming the workflow line.
+    ///
+    /// Comments in the workflows are checked too. A commented `cargo xtask` line is an
+    /// instruction to a human (e.g. how to regenerate a manifest), and a stale one is wrong
+    /// in the same way.
+    #[test]
+    fn every_workflow_xtask_command_is_dispatched() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".github/workflows");
+        let mut checked = 0usize;
+        let mut unknown: Vec<String> = Vec::new();
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .map(|e| e.unwrap().path())
+            .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")))
+            .collect();
+        entries.sort();
+        assert!(!entries.is_empty(), "no workflow files under {}", dir.display());
+
+        for path in entries {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (lineno, line) in text.lines().enumerate() {
+                let mut rest = line;
+                while let Some(i) = rest.find("cargo xtask ") {
+                    let after = &rest[i + "cargo xtask ".len()..];
+                    let cmd: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .collect();
+                    if !super::COMMANDS.iter().any(|(name, _)| *name == cmd) {
+                        unknown.push(format!(
+                            "{}:{}: `cargo xtask {cmd}`",
+                            path.file_name().unwrap().to_string_lossy(),
+                            lineno + 1
+                        ));
+                    }
+                    checked += 1;
+                    rest = after;
+                }
+            }
+        }
+        // Not vacuous: build.yml alone invokes eleven of them as of 9.1.
+        assert!(checked >= 10, "found only {checked} `cargo xtask` invocations — parser broken?");
+        assert!(
+            unknown.is_empty(),
+            "workflow invokes commands xtask does not dispatch (it would exit 1 and turn CI \
+             red with nothing naming the cause): {unknown:#?}"
+        );
+    }
+
+    /// A healthy amd64 tail, shaped exactly like `run_tests` prints it.
+    fn healthy_log(passed: usize, skipped: usize, arch_only: usize) -> String {
+        let mut log = String::from("[boot] stuff\n=== CPU EXCEPTION ===\n  (Breakpoint — resuming execution)\n");
+        for i in 0..passed {
+            log.push_str(&format!("[PASS] test_{i}\n"));
+        }
+        for i in 0..skipped {
+            log.push_str(&format!("[SKIP] test_s{i}: reason\n"));
+        }
+        for i in 0..arch_only {
+            log.push_str(&format!("[ARCH] test_a{i}: reason\n"));
+        }
+        log.push_str(&format!(
+            "\n----------------------------------------\n  Results: {passed} passed, 0 failed, \
+             {skipped} skipped, {arch_only} arch-only, {} total\n",
+            passed + skipped + arch_only
+        ));
+        log
+    }
+
+    /// The verdict chain's steps (1) and (2), against every way a log can lie.
+    ///
+    /// These are the in-process halves of 9.1's acceptance mutations; the end-to-end halves
+    /// (a real QEMU run) are recorded in the PR. Each case states the failure it must
+    /// produce, not merely that it fails, so a check that starts failing for the wrong
+    /// reason is caught too.
+    #[test]
+    fn verdict_chain_rejects_what_it_should() {
+        use super::{check_suite_serial as check, SuiteSerialError as E};
+
+        // Healthy, on both shapes of suite.
+        let amd64 = check(&healthy_log(55, 0, 0), 55).expect("healthy amd64 log");
+        assert_eq!((amd64.ran(), amd64.total), (55, 55));
+        let arm64 = check(&healthy_log(54, 0, 1), 55).expect("healthy aarch64 log");
+        assert_eq!((arm64.ran(), arm64.arch_only), (54, 1));
+
+        // Step (1) wins even when everything after it looks perfect — the "prints FATAL
+        // and exits 3" mutation.
+        let fatal = healthy_log(55, 0, 0).replace("[PASS] test_7\n", "[PASS] test_7\n  FATAL — halting CPU\n");
+        assert_eq!(check(&fatal, 55), Err(E::Fatal("FATAL — halting CPU")));
+        let selftest = format!("[selftest] user-as: FAIL — no frame\n{}", healthy_log(55, 0, 0));
+        assert_eq!(check(&selftest, 55), Err(E::Fatal("[selftest] user-as: FAIL")));
+
+        // Truncated: ten tests ran, the summary still says 55 total. Exit code would be 3.
+        let truncated = "[PASS] test_0\n".repeat(10)
+            + "  Results: 10 passed, 0 failed, 0 skipped, 0 arch-only, 55 total\n";
+        assert!(matches!(check(&truncated, 55), Err(E::Inconsistent(m)) if m.contains("truncated")));
+
+        // The summary claims more passes than the log shows.
+        let liar = healthy_log(55, 0, 0).replacen("[PASS] test_3\n", "", 1);
+        assert!(matches!(check(&liar, 55), Err(E::Inconsistent(m)) if m.contains("disagree")));
+
+        // Built from a different source than the one on disk.
+        assert!(matches!(check(&healthy_log(55, 0, 0), 56), Err(E::Inconsistent(m)) if m.contains("SUITE_SIZE")));
+
+        // The two re-balancing moves, seen at execution: a new skip, a second arch-only.
+        assert!(matches!(check(&healthy_log(54, 1, 0), 55), Err(E::Inconsistent(m)) if m.contains("skipped")));
+        assert!(matches!(check(&healthy_log(53, 0, 2), 55), Err(E::Inconsistent(m)) if m.contains("arch-only")));
+
+        // A real failure is reported as one, with its count.
+        let failed = healthy_log(54, 0, 0).replace("54 passed, 0 failed", "54 passed, 1 failed")
+            .replace("54 total", "55 total")
+            + "[FAIL] test_x: broke\n";
+        assert_eq!(check(&failed, 55), Err(E::TestsFailed(1)));
+
+        // No results line at all: the suite never finished.
+        assert_eq!(check("[PASS] test_0\n[PASS] test_1\n", 55), Err(E::NoResults));
+
+        // Format drift is drift, not a pass and not "no results".
+        let drift = healthy_log(55, 0, 0).replace("arch-only", "archonly");
+        assert!(matches!(check(&drift, 55), Err(E::Inconsistent(m)) if m.contains("parse")));
+
+        // Two runs in one log.
+        let twice = healthy_log(55, 0, 0) + &healthy_log(55, 0, 0);
+        assert!(matches!(check(&twice, 55), Err(E::Inconsistent(_))));
+
+        // The 9.2 tripwire: a RAN/RECOVERED line nobody reads fails the run.
+        let ran = healthy_log(55, 0, 0) + "[test] RAN: 55 RECOVERED: 0\n";
+        assert!(matches!(check(&ran, 55), Err(E::Inconsistent(m)) if m.contains("does not check it yet")));
+    }
+
+    /// Every self-test verdict line the kernel can print is a [`super::FATAL_SIGNATURES`]
+    /// entry — so the *next* self-test is covered on arrival, not after a review.
+    ///
+    /// The list's own comments record the pattern this closes: the 8.4 entries were added
+    /// "until a review of 8.4b went looking", 8.4d's after "a mutation … *still* exited 0",
+    /// 8.5b's with the note that "every entry above this one was added retroactively".
+    ///
+    /// Scans every string literal in `kernel/src` (outside `test_runner.rs`, whose failures
+    /// are reported as `[FAIL] test_` lines and counted by the results check) for the shape
+    /// of a self-test verdict: a `[tag]` prefix followed by `FAIL`. Each one must contain
+    /// some signature. The tokenizer is deliberately simple; if it ever misreads a file,
+    /// the failure names the literal it produced.
+    #[test]
+    fn every_kernel_fail_line_is_a_fatal_signature() {
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    rs_files(&p, out);
+                } else if p.extension().and_then(|x| x.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+        /// String literals in `src`, ignoring `//` comments and the `'"'` char literal.
+        fn literals(src: &str) -> Vec<String> {
+            let b = src.as_bytes();
+            let (mut i, mut out) = (0usize, Vec::new());
+            while i < b.len() {
+                match b[i] {
+                    b'/' if b.get(i + 1) == Some(&b'/') => {
+                        while i < b.len() && b[i] != b'\n' {
+                            i += 1;
+                        }
+                    }
+                    b'\'' if b.get(i + 1) == Some(&b'"') && b.get(i + 2) == Some(&b'\'') => i += 3,
+                    b'"' => {
+                        let start = i + 1;
+                        i += 1;
+                        while i < b.len() && b[i] != b'"' {
+                            i += if b[i] == b'\\' { 2 } else { 1 };
+                        }
+                        out.push(String::from_utf8_lossy(&b[start..i.min(b.len())]).into_owned());
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            out
+        }
+
+        let kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("kernel/src");
+        let mut files = Vec::new();
+        rs_files(&kernel, &mut files);
+        files.sort();
+
+        let (mut verdicts, mut uncovered) = (0usize, Vec::new());
+        for f in files {
+            if f.ends_with("test_runner.rs") {
+                continue;
+            }
+            for lit in literals(&std::fs::read_to_string(&f).unwrap()) {
+                // FAIL must come before the first ` — `, which is where every verdict line
+                // starts its detail. That excludes prose such as aarch64 boot's
+                // `[boot] NOTE: no timer IRQs — the … self-tests below … will FAIL`, the one
+                // false positive the first version of this test produced.
+                let head = lit.split(" — ").next().unwrap_or("");
+                let looks_like_verdict = lit.trim_start().starts_with('[')
+                    && head.contains(']')
+                    && head.contains("FAIL");
+                if !looks_like_verdict {
+                    continue;
+                }
+                verdicts += 1;
+                if !super::FATAL_SIGNATURES.iter().any(|s| lit.contains(s)) {
+                    uncovered.push(format!(
+                        "{}: {lit:?}",
+                        f.strip_prefix(&kernel).unwrap().display()
+                    ));
+                }
+            }
+        }
+        // Not vacuous: 8.10's tree has ~30 such lines across boot, percpu, page_table,
+        // el0_ipc, el0_soak, fpsimd and exceptions.
+        assert!(verdicts >= 20, "found only {verdicts} self-test verdict literals — tokenizer broken?");
+        assert!(
+            uncovered.is_empty(),
+            "the kernel can print these self-test failures, but no FATAL_SIGNATURES entry \
+             matches them, so both harnesses would let a run that prints them pass. Add a \
+             signature (the stable prefix up to FAIL) to FATAL_SIGNATURES: {uncovered:#?}"
+        );
     }
 }
 
@@ -3678,6 +4507,40 @@ Prerequisites:
     );
 }
 
+/// The signature every `cmd_*` entry point shares: the arguments after the command name.
+type CommandFn = fn(&[String]);
+
+/// Every `cargo xtask <command>` this binary dispatches, and the function it runs.
+///
+/// A table rather than a `match` since Phase 9.1, so that something other than `main` can
+/// ask what is dispatched: the unit test `every_workflow_xtask_command_is_dispatched` reads
+/// `.github/workflows/*.yml` and fails on any `cargo xtask <cmd>` this table lacks. That is
+/// the mechanical form of the rule 8.6 learned by breaking `main` for two runs — a CI step
+/// that invokes a command must land with or after the code — because an unknown command
+/// makes `xtask` exit 1, which CI reports as a red build with nothing pointing at the cause.
+///
+/// `help` / `--help` / `-h` are handled before this lookup and are deliberately absent: no
+/// workflow should invoke them, and listing them would let one pass this check.
+const COMMANDS: &[(&str, CommandFn)] = &[
+    ("build", cmd_build),
+    ("iso", cmd_iso),
+    ("run", cmd_run),
+    ("test", cmd_test),
+    ("image", cmd_image),
+    ("docs", cmd_docs),
+    ("verify-servers", cmd_verify_servers),
+    ("arm64-gate", cmd_arm64_gate),
+    ("arm64-smoke", cmd_arm64_smoke),
+    ("arm64-iso-smoke", cmd_arm64_iso_smoke),
+    ("arm64-gicv3-smoke", cmd_arm64_gicv3_smoke),
+    ("arm64-shell-smoke", cmd_arm64_shell_smoke),
+    // `arm64-fs-smoke` is the name 8.6 gave it, kept as an alias because `build.yml` still
+    // invokes it by that name; 8.7 broadened what it drives and renamed it. The workflow
+    // test below is what keeps this alias honest: delete it while the workflow still uses
+    // it and `cargo test -p xtask` fails, rather than CI.
+    ("arm64-fs-smoke", cmd_arm64_shell_smoke),
+];
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let subcommand_args = if args.len() > 1 { &args[1..] } else { &[] as &[String] };
@@ -3690,24 +4553,14 @@ fn main() {
     let command = &subcommand_args[0];
     let rest = &subcommand_args[1..];
 
-    match command.as_str() {
-        "build" => cmd_build(rest),
-        "iso" => cmd_iso(rest),
-        "run" => cmd_run(rest),
-        "test" => cmd_test(rest),
-        "image" => cmd_image(rest),
-        "docs" => cmd_docs(rest),
-        "verify-servers" => cmd_verify_servers(rest),
-        "arm64-gate" => cmd_arm64_gate(rest),
-        "arm64-smoke" => cmd_arm64_smoke(rest),
-        "arm64-iso-smoke" => cmd_arm64_iso_smoke(rest),
-        "arm64-gicv3-smoke" => cmd_arm64_gicv3_smoke(rest),
-        // `arm64-fs-smoke` is the name 8.6 gave it and is kept as an alias so the CI
-        // step added then keeps working; 8.7 broadened what it drives.
-        "arm64-shell-smoke" | "arm64-fs-smoke" => cmd_arm64_shell_smoke(rest),
-        "help" | "--help" | "-h" => print_usage(),
-        unknown => {
-            eprintln!("Unknown command: {unknown}\n");
+    if matches!(command.as_str(), "help" | "--help" | "-h") {
+        print_usage();
+        return;
+    }
+    match COMMANDS.iter().find(|(name, _)| *name == command.as_str()) {
+        Some((_, run)) => run(rest),
+        None => {
+            eprintln!("Unknown command: {command}\n");
             print_usage();
             process::exit(1);
         }
