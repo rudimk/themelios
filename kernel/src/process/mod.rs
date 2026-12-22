@@ -349,6 +349,24 @@ pub fn set_exit_code(pid: ProcessId, code: u64) {
     }
 }
 
+/// Record that process `pid` has finished with `code`, **everywhere that reports it**
+/// (Phase 9.3): the process table *and* the container registry.
+///
+/// The single hook every exit path calls: `exit_group` for a normal exit, and the fault
+/// reaper (`crate::fault`) for a task killed by a userspace fault, before it destroys the
+/// process. It exists because there used to be two half-hooks. `exit_group` recorded the
+/// status in the process table and never touched the registry, so a container started
+/// through the management API whose `/init` exited normally sat at `running` in
+/// `docker ps` forever: a zombie row that predates Phase 9. Only callers that remembered
+/// to call `registry::note_exit` themselves (the shell's `run`, and tests) saw `exited`.
+///
+/// The registry is updated after the process-table lock is released, so the two locks are
+/// never held together. A `pid` that is not a container's leaves the registry untouched.
+pub fn record_exit(pid: ProcessId, code: u64) {
+    set_exit_code(pid, code);
+    crate::container::registry::note_exit(pid, code);
+}
+
 /// The exit status of a process, or `None` if it is still running / not found.
 pub fn exit_status(pid: ProcessId) -> Option<u64> {
     let table = PROCESS_TABLE.lock();

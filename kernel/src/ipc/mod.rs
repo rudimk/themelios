@@ -193,6 +193,34 @@ pub fn create_endpoint(name: &str) -> u64 {
     id
 }
 
+/// Remove every trace of task `task_id` from the IPC layer: its entries in every
+/// endpoint's sender, receiver and caller queues, and its delivery slot (Phase 9.3).
+///
+/// Called by `sched::kill_task` for a task that died without leaving IPC by the normal
+/// path, i.e. one killed while blocked. Without it the dead task stays queued:
+///
+/// * as a **receiver**, it is handed the next message sent to the endpoint, which is then
+///   lost in its inbox rather than waiting for a live receiver;
+/// * as a **sender**, its message is delivered after it died;
+/// * as a **caller**, it is a reply token nobody is waiting on.
+///
+/// Callers blocked on a *dead server* are a different case and are not handled here:
+/// waking them needs an error return from `ipc_call`, which the ABI does not have.
+pub fn forget_task(task_id: TaskId) {
+    {
+        let mut registry = ENDPOINT_REGISTRY.lock();
+        for ep in registry.endpoints.iter_mut().flatten() {
+            ep.senders.retain(|w| w.task_id != task_id);
+            ep.receivers.retain(|w| w.task_id != task_id);
+            ep.callers.retain(|w| w.task_id != task_id);
+        }
+    }
+    let mut table = DELIVERY_TABLE.lock();
+    if let Some(slot) = table.get_mut(task_id) {
+        *slot = None;
+    }
+}
+
 /// Destroy an endpoint, removing it from the registry.
 ///
 /// Any tasks blocked on this endpoint will remain blocked (they should be

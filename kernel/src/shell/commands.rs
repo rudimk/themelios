@@ -1179,10 +1179,19 @@ pub fn cmd_run(args: &str) {
     registry::set_state(&id, ContainerState::Running);
     crate::container::start(pid);
     // Wait (bounded) for the container to exit, then report its status.
+    //
+    // **Read the registry row, not the process slot (Phase 9.3).** Every exit path now
+    // reports through `process::record_exit`, which updates both. But a container killed
+    // by a userspace fault is torn down by the fault reaper, which removes its process
+    // slot, so `process::exit_status` returns `None` for it forever. The registry row
+    // survives the process, and is the record `docker ps` reads too. Before 9.2 there was
+    // nothing to wait for in that case: the demo image's `/init` faults (it expects a
+    // result page this command does not map), and the fault halted the node.
     for _ in 0..5_000_000 {
-        if let Some(code) = crate::process::exit_status(pid) {
-            registry::note_exit(pid, code);
+        if let Some(ContainerState::Exited(code)) = registry::lookup(&id).map(|m| m.state) {
             println!("run: container {} exited with code {}", short, code);
+            // A normal exit leaves the process for its waiter to destroy; a fault-killed
+            // one is already gone, and `destroy_process` says so harmlessly.
             crate::process::destroy_process(pid);
             return;
         }

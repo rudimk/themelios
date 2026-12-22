@@ -159,6 +159,9 @@ static TESTS: &[TestCase] = &[
     // Phase 9.2. Last, so a regression that halts the node on a userspace fault fails
     // after every other test has reported rather than taking the whole suite with it.
     TestCase { name: "test_userspace_fault_kills_task", func: test_userspace_fault_kills_task },
+    // Phase 9.3.
+    TestCase { name: "test_container_fault_reports_exit", func: test_container_fault_reports_exit },
+    TestCase { name: "test_killed_task_leaves_no_ipc_waiter", func: test_killed_task_leaves_no_ipc_waiter },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -284,7 +287,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 56;
+const SUITE_SIZE: usize = 58;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -5184,12 +5187,17 @@ fn test_container_registry() -> Result<(), &'static str> {
     // found `None`, skipped `note_exit`, and left the row `Running`. That was observed in
     // a Phase 9.2 aarch64 run under load: `linux-smoke ok` printed, no `exit_group` line,
     // then `db row not Exited(0)`. A pre-existing race, not a 9.2 regression.
-    if !wait_ticks(SERVER_READY_TIMEOUT_TICKS, || process::exit_status(by_name.pid).is_some()) {
+    //
+    // **And no `registry::note_exit` by hand any more (Phase 9.3).** This test used to call
+    // it itself after reading the exit status, which is why it passed while a container
+    // started through the management API sat at `running` in `docker ps` forever: the
+    // kernel's own exit path never told the registry. `exit_group` now does, through
+    // `process::record_exit`, so the row must reach `Exited` with nobody's help.
+    if !wait_ticks(SERVER_READY_TIMEOUT_TICKS, || {
+        matches!(registry::lookup(&id2).map(|m| m.state), Some(ContainerState::Exited(_)))
+    }) {
         process::destroy_process(by_name.pid);
-        return Err("db container reported its result but never exited");
-    }
-    if let Some(code) = process::exit_status(by_name.pid) {
-        registry::note_exit(by_name.pid, code);
+        return Err("db container exited but its registry row never left Running");
     }
     process::destroy_process(by_name.pid);
     if registry::lookup(&id2).unwrap().state != ContainerState::Exited(0) {
@@ -5900,7 +5908,7 @@ fn test_api_server() -> Result<(), &'static str> {
 /// from the live counter, the expectation from the source, and neither can quietly follow
 /// the other. A test that provokes a fault must raise this in the same commit, exactly as
 /// a new test must raise `SUITE_SIZE`.
-const EXPECTED_FAULTS_RECOVERED: usize = 2;
+const EXPECTED_FAULTS_RECOVERED: usize = 3;
 
 // The two ring-3 payloads, one per fault class, assembled rather than hand-encoded (the
 // `process::init` mechanism). Each is loaded as a flat server binary at the server code
@@ -6075,13 +6083,10 @@ fn provoke_userspace_fault(
 ///   U/S bit it keyed on reads 0, "kernel", and halts.
 fn test_userspace_fault_kills_task() -> Result<(), &'static str> {
     use crate::fault::FaultClass;
-    // SAFETY: taking the addresses of linker symbols; nothing is read through them here.
-    let (mem, ud) = unsafe {
-        (
-            asm_blob(&raw const fault_payload_mem_start, &raw const fault_payload_mem_end),
-            asm_blob(&raw const fault_payload_ud_start, &raw const fault_payload_ud_end),
-        )
-    };
+    // Taking a raw pointer to an extern static needs no `unsafe`; reading through it does,
+    // and `asm_blob` carries that.
+    let mem = asm_blob(&raw const fault_payload_mem_start, &raw const fault_payload_mem_end);
+    let ud = asm_blob(&raw const fault_payload_ud_start, &raw const fault_payload_ud_end);
     // The raw cause each payload must produce: amd64 vector numbers, aarch64 `ESR.EC`s.
     #[cfg(target_arch = "x86_64")]
     let (mem_raw, ud_raw) = (14, 6); // #PF, #UD
@@ -6142,5 +6147,195 @@ fn destroy_moves_off_installed_root() -> Result<(), &'static str> {
     if still_on_it {
         return Err("destroy_process freed the address space the CPU is translating through");
     }
+    Ok(())
+}
+
+// ============================================================
+//  Phase 9.3 — the fault-kill is observable from outside the kernel
+// ============================================================
+
+/// A container whose `/init` faults is reported as **exited, code 139**, through the
+/// management ABI, within this test: Phase 9.3's acceptance criterion.
+///
+/// The provocation needs no new payload. The demo image's `/init` is `LINUX_SMOKE`, a test
+/// fixture that writes its result to a page the kernel is meant to map at `0x0600_0000`.
+/// This test deliberately maps nothing, so `/init` takes a translation fault on its first
+/// store, which is what the shell's `run` command has done since Phase 5.
+///
+/// Every assertion is read through a channel outside the faulting task:
+///
+/// * `SYS_MGMT` **inspect** reports `"Status":"exited"` and `"ExitCode":139`, and **list**
+///   includes the container as `exited`. This is the criterion: without it, every other
+///   check in the phase passes for a node whose `docker ps` lies.
+/// * The registry row is `Exited(139)`: SIGSEGV, as `fault::exit_code_for` maps a memory
+///   fault. It must not be `Running`, which is what the row said before 9.3.
+/// * `stop` now answers `InvalidState`, as for any exited container. It does not try to
+///   tear down a process that is already gone.
+/// * An `AuditOp::FaultKill` entry names the container's process, and the recovery counter
+///   rose by exactly one.
+fn test_container_fault_reports_exit() -> Result<(), &'static str> {
+    use crate::audit::{self, AuditOp};
+    use crate::cap::{CapRights, CapType, Capability};
+    use crate::container::registry::{self, ContainerState};
+    use crate::fault;
+    use crate::mgmt::{self, MgmtError};
+    use crate::process;
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    let mount = bring_up_ext2_mount("ext2-disk-cfault", "ext2-cfault")?;
+    let id = registry::create_on_mount("demo", "faulty-init", mount)
+        .map_err(|_| "create faulty-init failed")?;
+    let pid = registry::lookup(&id).ok_or("row missing")?.pid;
+
+    // A management-cap holder to drive the ABI, as the api-server would.
+    let (api, _) = process::create_process("cfault-api", None);
+    let cap = process::with_cspace_mut(api, |cs| {
+        cs.insert(Capability {
+            cap_type: CapType::Management,
+            rights: CapRights::READ | CapRights::WRITE,
+            parent: None,
+        })
+    })
+    .ok_or("no cspace")?
+    .map_err(|_| "insert management cap failed")?;
+
+    let recovered_before = fault::faults_recovered();
+    let seq_before = audit::current_seq();
+
+    mgmt::start(api, cap, "faulty-init").map_err(|_| "mgmt start failed")?;
+
+    // Wait for the terminal state *and* the teardown, so the checks below see the
+    // finished picture rather than a moment in between.
+    let done = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || {
+        matches!(registry::lookup(&id).map(|m| m.state), Some(ContainerState::Exited(_)))
+            && !process::exists(pid)
+    });
+    let state = registry::lookup(&id).map(|m| m.state);
+    if !done {
+        process::destroy_process(api);
+        return Err(match state {
+            Some(ContainerState::Running) => {
+                "the container's /init faulted but the registry still says running"
+            }
+            _ => "the container never reached a terminal state, or was never reaped",
+        });
+    }
+    if state != Some(ContainerState::Exited(139)) {
+        process::destroy_process(api);
+        return Err("the fault-killed container is not Exited(139)");
+    }
+
+    let inspect = mgmt::inspect(api, cap, "faulty-init").map_err(|_| "inspect failed")?;
+    if !contains(&inspect, b"\"Status\":\"exited\"") || !contains(&inspect, b"\"ExitCode\":139") {
+        process::destroy_process(api);
+        return Err("SYS_MGMT inspect does not report exited / 139");
+    }
+    let list = mgmt::list(api, cap).map_err(|_| "list failed")?;
+    let row = list
+        .windows(b"/faulty-init".len())
+        .position(|w| w == b"/faulty-init")
+        .ok_or("SYS_MGMT list does not include the container")?;
+    // The summary object's fields follow its name; the next `"State"` is this row's.
+    let after_name = &list[row..];
+    let state_at = after_name
+        .windows(b"\"State\":".len())
+        .position(|w| w == b"\"State\":")
+        .ok_or("list row has no State")?;
+    if !after_name[state_at..].starts_with(b"\"State\":\"exited\"") {
+        process::destroy_process(api);
+        return Err("SYS_MGMT list reports the fault-killed container as not exited");
+    }
+    match mgmt::stop(api, cap, "faulty-init") {
+        Err(MgmtError::InvalidState) => {}
+        _ => {
+            process::destroy_process(api);
+            return Err("stop of the fault-killed container should be InvalidState");
+        }
+    }
+
+    if fault::faults_recovered() != recovered_before + 1 {
+        process::destroy_process(api);
+        return Err("faults_recovered did not rise by exactly one for the container fault");
+    }
+    match fault::record_for_process(pid) {
+        Some(r) if r.class == fault::FaultClass::Memory => {}
+        _ => {
+            process::destroy_process(api);
+            return Err("no Memory fault recorded for the container's process");
+        }
+    }
+    let audited = audit::last_entries(512)
+        .iter()
+        .any(|e| e.seq >= seq_before && e.operation == AuditOp::FaultKill && e.source_pid == pid);
+    if !audited {
+        process::destroy_process(api);
+        return Err("no FaultKill audit entry names the container's process");
+    }
+
+    registry::remove(&id);
+    process::destroy_process(api);
+    Ok(())
+}
+
+/// Endpoint the two receiver tasks below block on. A static, because `sched::spawn` takes
+/// a plain `fn()` with nothing captured.
+static STALE_EP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// What the live receiver got: word 0 of its message, or 0 for nothing yet.
+static STALE_GOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A task killed while blocked in `ipc_receive` does not stay queued as a receiver
+/// (Phase 9.3, `ipc::forget_task`).
+///
+/// Before 9.3 it stayed in the queue, and `ipc_send` pops receivers in order: the next
+/// message went to the dead task's inbox and was lost, while `ipc_send` returned `Ok`.
+/// This test sets that up with a dead receiver queued ahead of a live one. It then checks
+/// that the live one gets the message, and that the endpoint has no receiver left. Both
+/// fail without the fix, the first one by losing the message.
+fn test_killed_task_leaves_no_ipc_waiter() -> Result<(), &'static str> {
+    use crate::ipc::{self, IpcMessage};
+    use crate::sched::{self, task::TaskState};
+    use core::sync::atomic::Ordering;
+
+    const PAYLOAD: u64 = 0x5_1A1E;
+
+    fn receiver_entry() {
+        let ep = STALE_EP.load(Ordering::SeqCst);
+        if let Ok(msg) = ipc::ipc_receive(ep) {
+            STALE_GOT.store(msg.words[0], Ordering::SeqCst);
+        }
+    }
+
+    let ep = ipc::create_endpoint("stale-recv");
+    STALE_EP.store(ep, Ordering::SeqCst);
+    STALE_GOT.store(0, Ordering::SeqCst);
+
+    // The receiver that will be killed while it is blocked.
+    let doomed = sched::spawn("doomed-recv", receiver_entry);
+    if !wait_ticks(SERVER_READY_TIMEOUT_TICKS, || ipc::endpoint_has_receiver(ep)) {
+        return Err("the first receiver never blocked on the endpoint");
+    }
+    if !sched::kill_task(doomed) {
+        return Err("kill_task refused the blocked receiver");
+    }
+    if !matches!(sched::task_state(doomed), None | Some(TaskState::Dead)) {
+        return Err("the killed receiver is not Dead");
+    }
+
+    // A live receiver, then a message for whoever is first in the queue.
+    sched::spawn("live-recv", receiver_entry);
+    if !wait_ticks(SERVER_READY_TIMEOUT_TICKS, || ipc::endpoint_has_receiver(ep)) {
+        return Err("the live receiver never blocked on the endpoint");
+    }
+    ipc::ipc_send(ep, IpcMessage::new([PAYLOAD, 0, 0, 0]), 0).map_err(|_| "ipc_send failed")?;
+    if !wait_ticks(SERVER_READY_TIMEOUT_TICKS, || STALE_GOT.load(Ordering::SeqCst) == PAYLOAD) {
+        return Err("the message went to the killed receiver and was lost");
+    }
+    if ipc::endpoint_has_receiver(ep) {
+        return Err("a receiver is still queued after both were accounted for");
+    }
+    ipc::destroy_endpoint(ep);
     Ok(())
 }
