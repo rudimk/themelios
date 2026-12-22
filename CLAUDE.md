@@ -154,10 +154,17 @@ When starting or completing a phase, update all three locations (this table, the
 | **6** | Docker-compatible management API | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port (boot, memory, scheduler, shell) | Complete (ring-0 core; EL0/storage/net/containers deferred) |
 | **8** | aarch64 parity (EL0, storage, net, containers) | **Complete — parity reached** |
-| **9** | Testing and benchmarks | **In progress — 9.1 done (harness verdict chain + ratchet)** |
+| **9** | Testing and benchmarks | **In progress — 9.1–9.2 done (harness verdict chain; userspace fault kills the task)** |
 | **10** | Kubernetes worker node (full parity) | Not started |
 | **11** | GPU support across clouds | Not started |
 | **12** | Production operations (observability, updates) | Not started |
+
+## Branches
+
+**Name new branches `rudimk/<topic>`, not `claude/<topic>`** (e.g.
+`rudimk/phase-9.2-fault-kill`). Each sub-phase is a fresh branch + PR off the latest
+`main`. Branches created before Phase 9.2 use the old `claude/` prefix; leave those names as
+they are rather than renaming history.
 
 ## Current Status — resume here
 
@@ -165,6 +172,35 @@ _Single source of truth for "where are we / what's next". Update the relevant
 line when finishing a sub-phase. Detailed per-sub-phase checklists live in
 `.sisyphus/plans/` (tracked in git); the git commit history has the full
 narrative per commit._
+
+**Phase 9.2 — a userspace fault kills the task, not the node: COMPLETE.** Both
+architectures now recover from a fault raised by ring 3 / EL0 instead of halting. The
+predicates are the plan's: amd64 `frame.cs & 3 == 3` gated by an enumerated
+`USER_RECOVERABLE_VECTORS` list (`idt.rs`); aarch64 slot 8 checked before the class, gated by
+`EL0_RECOVERABLE_ECS`, which includes `0x18` (trapped MSR/MRS) (`exceptions.rs`). Both call
+`fault::kill_current_for_fault`. It marks the task `Dead` through the new
+`sched::kill_current_from_exception`, records the fault and bumps `faults_recovered()` (a
+plain static, not `PerCpu`, because of the user GS base). It then queues the process for a
+new **reaper task**, calls `schedule()`, and panics if that returns. `run_tests` asserts
+`passed + failed == TESTS.len()` and prints `[test] RAN: n RECOVERED: m`. 9.1's tripwire
+fired as designed; the harness now requires `RECOVERED == EXPECTED_FAULTS_RECOVERED`, read
+from `test_runner.rs`. Suite **56** (`test_userspace_fault_kills_task`: one memory fault and
+one undefined instruction per architecture, each held to exactly +1 on the counter with
+death read from the scheduler). Ratchet minimum raised to 56. amd64 also gets a lock-free
+`sched::CURRENT_TASK_HINT` for the fatal reporter.
+
+**A use-after-free the plan did not list, now closed for every caller.** Switching from a
+dead user task to a kernel task never touches CR3 / `TTBR0_EL1`, so a process torn down
+afterwards had its root freed *while installed*. That covers the reaper, and every test
+that destroys an exited server. `AddressSpace::destroy` now moves the CPU off an
+installed root first (`paging::release_user_root`). The fault test **could not see the bug**:
+deleting the guard left the suite green, because freed table frames keep their contents
+until reused. So it has its own direct check, `destroy_moves_off_installed_root`, which
+fails on that mutation. The payloads are two `global_asm!` blobs loaded through
+`spawn_server` as flat binaries, so 9.2 did not need 9.4's payload pipeline. Also fixed: a
+pre-existing race in which `test_container_registry` and `test_container_run` read the exit
+status before `exit_group` had run (plan D8). 9.3 (exit status, registry, audit, teardown
+inventory) is next.
 
 **Phase 9.1 — the harness can see: COMPLETE (xtask only, no kernel change).** Both
 `cmd_test` paths now decide a run in three steps, in order: (1) fail on any entry in
@@ -185,7 +221,7 @@ dispatch table, and every kernel self-test `[tag] … FAIL` literal is covered b
 signature. All mutation-tested; see the 9.1 PR.
 
 **Phase 9 — testing and benchmarks: IN PROGRESS. Plan v2 is written and reviewed;
-9.1 is implemented, 9.2 onward is not.** Plan in `.sisyphus/plans/phase9-testing-benchmarks.md`, nine
+9.1 and 9.2 are implemented, 9.3 onward is not.** Plan in `.sisyphus/plans/phase9-testing-benchmarks.md`, nine
 sub-phases, after three adversarial review passes that returned REVISE unanimously and
 falsified **eleven v1 claims** — including both architecture predicates 9.1 was built on,
 the dependency arrow between the first two sub-phases, and the acceptance criterion of the

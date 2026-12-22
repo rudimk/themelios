@@ -369,6 +369,8 @@ a resumable fatal arm should add the third call site. And reaching `schedule()` 
 non-tick exception context **already happens** — `SYS_EXIT` → `block_current_task`
 (`arch/aarch64/syscall.rs:684`, `sched/mod.rs:841-855`) — so v1's risk 1 was false.
 
+**Status: implemented (see the 9.2 PR for the mutation table).** Deviations D4–D7 below.
+
 ### 9.3 — Teardown: the fault-kill must be observable from outside the kernel
 
 **Deliver** the reaper hook recording **both** `process::set_exit_code` and
@@ -692,3 +694,36 @@ corrections are: a reader should be able to see which claims survived contact wi
   doc comment of `both_arches_stage_the_same_smoke_elfs` had been split around
   `no_phase8_test_was_retired_by_weakening_it`, so rustdoc attached the first half of one
   test's explanation to the other. Rejoined.
+- **D4 (9.2).** "`exception_handler` takes `&InterruptStackFrame`, not `&mut` — needs
+  changing" did not survive implementation. The kill path diverges: it never writes the
+  frame and never returns through it, because the dead task is not resumed. Nothing needed
+  `&mut`, so the signature is unchanged.
+- **D5 (9.2).** Missed by the plan: **`AddressSpace::destroy` freed roots that were still
+  installed.** `schedule()` installs a root for a task that has one and never removes one,
+  so after a user task dies and a kernel task runs, CR3 / `TTBR0_EL1` still points at the
+  dead process's tree. Every caller of `destroy_process` from a kernel task had this hazard
+  before 9.2: the reaper, and every test that tears down an exited server. Fixed inside
+  `destroy` with `paging::release_user_root` on both architectures. **The fault test could
+  not catch it**: deleting the guard left the suite green, because freed frames keep their
+  contents until reused. So 9.2 checks the property directly
+  (`destroy_moves_off_installed_root`), and that check fails under the same mutation.
+- **D6 (9.2).** "One provocation per architecture" did not wait for 9.4's payload pipeline.
+  `spawn_server` takes any flat binary, so the two provocations are `global_asm!` blobs in
+  `test_runner.rs` (the `process::init` mechanism). They make no syscalls, so there are no
+  numbers to keep in sync, and there are no hash manifests to regenerate. 9.4 is still
+  needed for 9.5's argv-parameterised suite. 9.2 provokes two faults per architecture, not
+  one, because `#UD` is the case C1 showed the v1 predicate getting wrong.
+- **D7 (9.2).** The falsification verdicts differ from the plan's text, because 9.1 changed
+  the harness. Reverting the ring-3 branch on amd64 is not reported as a **hang** any more:
+  the harness sees `FATAL — halting CPU` and stops at step (1). On aarch64 it is not reported
+  as **died mid-suite** either: the panic handler prints `KERNEL PANIC` before PSCI powers off,
+  and step (1) catches that first. Both runs are red, and the reports are more specific than
+  the plan expected. The exact lines are in the PR.
+- **D8 (9.2).** Found while running the aarch64 falsification under load, and older than
+  this phase: `test_container_registry` and `test_container_run` read `process::exit_status`
+  **once**, as soon as the payload's result page showed its magic. The payload writes that
+  page, and its stdout line, *before* calling `exit_group`. A preemption between the two
+  leaves the status `None`. Observed: `linux-smoke ok`, no `exit_group` line, then
+  `[FAIL] test_container_registry: db row not Exited(0) after a real exit`. Both now wait,
+  bounded, for the exit itself. Fixed in 9.2 because a flaky gate is worse than none, and
+  the fix is a bounded wait rather than a weakened assertion.

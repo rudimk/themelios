@@ -1026,27 +1026,17 @@ const FATAL_SIGNATURES: &[&str] = &[
 // (3) but nothing read the results line on either architecture — `Results: N passed` was a
 // number asserting a claim to no reader.
 //
-// # Why the results line, and not the plan's `RAN:`/`RECOVERED:` lines (yet)
+// # `RAN:` and `RECOVERED:` (9.1 → 9.2)
 //
-// The plan's step (2) parses `[test] RAN: <n> RECOVERED: <m>`, which 9.2 adds to the
-// kernel along with the fault-recovery counter `RECOVERED` counts. 9.1 is a no-kernel-change
-// sub-phase, so those lines do not exist yet, and there were two ways to land the clause:
-//
-// * **RAN is landed now, against the line that already exists.** `RAN == TESTS.len()` is
-//   exactly `passed + failed == total - skipped - arch_only`, and every one of those numbers
-//   is on the `Results:` line `run_tests` has printed since Phase 7.4. So the property the
-//   clause exists for — a truncated suite cannot pass — is checkable today, with every count
-//   cross-checked against the per-test `[PASS]`/`[FAIL]`/`[SKIP]`/`[ARCH]` lines.
-// * **RECOVERED is deferred to 9.2**, deliberately rather than half-done. It has no producer
-//   and no expected value until 9.2 defines the fault class's expected total. Printing
-//   `RECOVERED: 0` from a 9.1 kernel change would be a number asserting nothing — the exact
-//   pattern this phase exists to stop — and a "tolerant" parser that accepted its absence
-//   would be a check that cannot fail.
-//
-// What stops the deferral being forgotten is mechanical: [`check_suite_serial`] **fails** a
-// log that contains a `[test] RAN:` or `[test] RECOVERED:` line, saying the harness does not
-// check it yet. So the 9.2 kernel change that first prints one cannot go green until this
-// parser is extended to read it.
+// The plan's step (2) parses `[test] RAN: <n> RECOVERED: <m>`. 9.1 had no kernel change, so
+// it checked `RAN` against the `Results:` line (the same quantity) and **failed** any log
+// carrying either line until the harness was taught to read it. 9.2 made the kernel print
+// the line, that tripwire fired exactly as intended, and this is the check that replaced
+// it: `RAN` must equal the tests that reported, and `RECOVERED` — the kernel's live
+// fault-recovery counter — must equal `EXPECTED_FAULTS_RECOVERED`, read from the source.
+// The number and its expectation come from different places, so neither can follow the
+// other. Exactly, not at least: a task resumed into its faulting instruction re-faults
+// forever, and every recovery is counted, so `>=` would pass a fault storm.
 
 /// What `run_tests` reports on its `Results:` line.
 ///
@@ -1118,12 +1108,13 @@ impl std::fmt::Display for SuiteSerialError {
     }
 }
 
-/// Smallest `SUITE_SIZE` the source may declare — the Phase 8 result.
+/// Smallest `SUITE_SIZE` the source may declare: the Phase 8 result (55), plus 9.2's
+/// `test_userspace_fault_kills_task`.
 ///
 /// The kernel's own `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assertion **re-balances**:
 /// lower `SUITE_SIZE` along with `TESTS` and it still holds. Raising this is how a phase
 /// that adds tests locks them in; lowering it needs a reason in the commit that does it.
-const RATCHET_MIN_SUITE_SIZE: usize = 55;
+const RATCHET_MIN_SUITE_SIZE: usize = 56;
 
 /// Most entries either `SKIPPED` list may hold. Zero since 8.10 reached parity.
 ///
@@ -1183,26 +1174,17 @@ fn parse_results_line(line: &str) -> Option<SuiteResults> {
 /// * `skipped` and `arch_only` are within the ratchet — the execution-level twin of the
 ///   source-level unit test, since the source could be right and the build stale;
 /// * `failed == 0`;
-/// * no `[test] RAN:` / `[test] RECOVERED:` line is present — the 9.2 tripwire described
-///   above the [`SuiteResults`] definition.
-fn check_suite_serial(serial: &str, suite_size: usize) -> Result<SuiteResults, SuiteSerialError> {
+/// * exactly one `[test] RAN: <n> RECOVERED: <m>` line, with `n == passed + failed` and
+///   `m == EXPECTED_FAULTS_RECOVERED` — M1(d), described above the [`SuiteResults`]
+///   definition.
+fn check_suite_serial(serial: &str, spec: &SuiteSpec) -> Result<SuiteResults, SuiteSerialError> {
+    let suite_size = spec.suite_size;
     // Step (1).
     if let Some(sig) = FATAL_SIGNATURES.iter().find(|s| serial.contains(**s)) {
         return Err(SuiteSerialError::Fatal(sig));
     }
 
     // Step (2).
-    for unchecked in ["[test] RAN:", "[test] RECOVERED:"] {
-        if serial.contains(unchecked) {
-            return Err(SuiteSerialError::Inconsistent(format!(
-                "the kernel prints '{unchecked}' but the harness does not check it yet. \
-                 That line is M1(c) of the Phase 9 plan and M1(d) is this parser reading \
-                 it: extend `check_suite_serial` in the same change, or the number is \
-                 asserted to no reader."
-            )));
-        }
-    }
-
     let results_lines: Vec<&str> = serial
         .lines()
         .filter(|l| l.trim_start().starts_with("Results: "))
@@ -1276,7 +1258,64 @@ fn check_suite_serial(serial: &str, suite_size: usize) -> Result<SuiteResults, S
     if r.failed > 0 {
         return Err(SuiteSerialError::TestsFailed(r.failed));
     }
+
+    // M1(d): the `RAN:` / `RECOVERED:` line, after the results line has cleared — a
+    // failing test is reported as itself rather than as a recovery-count mismatch.
+    let ran_lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.trim_start().starts_with("[test] RAN: "))
+        .collect();
+    let (ran, recovered) = match ran_lines.as_slice() {
+        [one] => parse_ran_line(one).ok_or_else(|| {
+            SuiteSerialError::Inconsistent(format!(
+                "could not parse {:?} — `run_tests`' RAN/RECOVERED line and \
+                 `parse_ran_line` have drifted apart",
+                one.trim()
+            ))
+        })?,
+        [] => {
+            return bad(String::from(
+                "no `[test] RAN: <n> RECOVERED: <m>` line — the kernel stopped reporting \
+                 how many tests ran and how many userspace faults it recovered from",
+            ))
+        }
+        many => return bad(format!("{} `[test] RAN:` lines in one run", many.len())),
+    };
+    if ran != r.ran() {
+        return bad(format!(
+            "the kernel reports RAN: {ran} but the results line accounts for {} tests",
+            r.ran()
+        ));
+    }
+    if recovered != spec.expected_recovered {
+        return bad(format!(
+            "RECOVERED: {recovered}, but the suite provokes exactly {} userspace faults \
+             (EXPECTED_FAULTS_RECOVERED in test_runner.rs). Fewer means a provocation \
+             provoked nothing; more means a fault was recovered that no test asked for — \
+             a re-faulting task, or a fault from code that should not fault.",
+            spec.expected_recovered
+        ));
+    }
     Ok(r)
+}
+
+/// Parse `[test] RAN: <n> RECOVERED: <m>` into `(n, m)`. Strict, like
+/// [`parse_results_line`].
+fn parse_ran_line(line: &str) -> Option<(usize, usize)> {
+    let rest = line.trim().strip_prefix("[test] RAN: ")?;
+    let (ran, rest) = rest.split_once(' ')?;
+    let recovered = rest.strip_prefix("RECOVERED: ")?;
+    Some((ran.parse().ok()?, recovered.parse().ok()?))
+}
+
+/// What the source says a run must report — both read out of `test_runner.rs`, so the
+/// harness's expectations change in the same commit as the tests they describe.
+#[derive(Debug, Clone, Copy)]
+struct SuiteSpec {
+    /// `const SUITE_SIZE`: the `total` on the results line.
+    suite_size: usize,
+    /// `const EXPECTED_FAULTS_RECOVERED`: the `RECOVERED` the run must print (Phase 9.2).
+    expected_recovered: usize,
 }
 
 /// Path of the kernel's test tables, relative to the workspace root.
@@ -1302,10 +1341,16 @@ fn strip_line_comments(src: &str) -> String {
 /// Duplicated is `None` rather than "the first": two declarations would mean per-arch
 /// suite sizes, which is a design change this parser should be updated for, not guess at.
 fn parse_suite_size(src: &str) -> Option<usize> {
+    parse_usize_const(src, "SUITE_SIZE")
+}
+
+/// The value of `const <name>: usize = N;` in `src`, with [`parse_suite_size`]'s rules.
+fn parse_usize_const(src: &str, name: &str) -> Option<usize> {
     let stripped = strip_line_comments(src);
+    let decl = format!("const {name}: usize = ");
     let mut found = stripped
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("const SUITE_SIZE: usize = "))
+        .filter_map(|l| l.trim().strip_prefix(decl.as_str()))
         .map(|rest| rest.trim_end_matches(';').trim().parse::<usize>());
     let first = found.next()?.ok()?;
     if found.next().is_some() {
@@ -1341,15 +1386,16 @@ fn count_static_entries(src: &str, name: &str, ty: &str) -> Vec<usize> {
     counts
 }
 
-/// Read `SUITE_SIZE` out of the source for [`check_suite_serial`], or stop the harness.
+/// Read the [`SuiteSpec`] out of the source for [`check_suite_serial`], or stop the harness.
 ///
-/// Failing here rather than skipping the check: a harness that could not determine the
-/// suite size and carried on would be exactly the unread-number problem 9.1 removes.
-fn suite_size_or_exit(root: &Path) -> usize {
+/// Failing here rather than skipping the check: a harness that could not determine what
+/// the run must report and carried on would be exactly the unread-number problem 9.1
+/// removed.
+fn suite_spec_or_exit(root: &Path) -> SuiteSpec {
     let path = root.join(TEST_RUNNER_RS);
     let src = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    match parse_suite_size(&src) {
+    let suite_size = match parse_suite_size(&src) {
         // The ratchet, applied where the run is judged as well as in `cargo test -p xtask`:
         // a contributor who runs only the suite should hear about a lowered suite too.
         Some(n) if n < RATCHET_MIN_SUITE_SIZE => {
@@ -1369,7 +1415,19 @@ fn suite_size_or_exit(root: &Path) -> usize {
             );
             process::exit(1);
         }
-    }
+    };
+    let expected_recovered = match parse_usize_const(&src, "EXPECTED_FAULTS_RECOVERED") {
+        Some(n) => n,
+        None => {
+            eprintln!(
+                "could not find a single `const EXPECTED_FAULTS_RECOVERED: usize = N;` in {} \
+                 — the harness cannot check the run's RECOVERED count without it",
+                path.display()
+            );
+            process::exit(1);
+        }
+    };
+    SuiteSpec { suite_size, expected_recovered }
 }
 
 /// `cargo xtask test --arch aarch64` — run the kernel suite on QEMU `virt`.
@@ -1592,8 +1650,8 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
     // The FAIL sentinel used to be checked first, as "more specific than anything
     // inferred". It is subsumed: a run with failures has a results line with `failed > 0`,
     // which step (2) reports with the count, and a fatal signature is more specific still.
-    let suite_size = suite_size_or_exit(root);
-    match check_suite_serial(&serial, suite_size) {
+    let spec = suite_spec_or_exit(root);
+    match check_suite_serial(&serial, &spec) {
         Ok(results) => {
             if !serial.contains(PASS) {
                 eprintln!(
@@ -3551,8 +3609,8 @@ fn cmd_test(args: &[String]) {
     println!("--- amd64 serial output ---\n{serial}\n---------------------------");
 
     // Steps (1) and (2) of the verdict chain, shared with aarch64.
-    let suite_size = suite_size_or_exit(&root);
-    let results = match check_suite_serial(&serial, suite_size) {
+    let spec = suite_spec_or_exit(&root);
+    let results = match check_suite_serial(&serial, &spec) {
         Ok(r) => r,
         Err(SuiteSerialError::NoResults) => {
             // The suite did not reach its end. Say what QEMU did, which is the one thing
@@ -4159,6 +4217,10 @@ mod tests {
 
         let size = super::parse_suite_size(&src)
             .expect("one `const SUITE_SIZE: usize = N;` in test_runner.rs");
+        // The harness also needs this one to judge `RECOVERED`; a run would stop on its
+        // absence, and this says so before anyone boots QEMU.
+        super::parse_usize_const(&src, "EXPECTED_FAULTS_RECOVERED")
+            .expect("one `const EXPECTED_FAULTS_RECOVERED: usize = N;` in test_runner.rs");
         assert!(
             size >= super::RATCHET_MIN_SUITE_SIZE,
             "SUITE_SIZE is {size}, below the ratchet's {}. The kernel's own size assertion \
@@ -4300,10 +4362,16 @@ mod tests {
         }
         log.push_str(&format!(
             "\n----------------------------------------\n  Results: {passed} passed, 0 failed, \
-             {skipped} skipped, {arch_only} arch-only, {} total\n",
+             {skipped} skipped, {arch_only} arch-only, {} total\n[test] RAN: {passed} RECOVERED: 2\n",
             passed + skipped + arch_only
         ));
         log
+    }
+
+    /// The spec a log is checked against: `size` tests, and the two userspace faults 9.2's
+    /// test provokes.
+    fn spec(size: usize) -> super::SuiteSpec {
+        super::SuiteSpec { suite_size: size, expected_recovered: 2 }
     }
 
     /// The verdict chain's steps (1) and (2), against every way a log can lie.
@@ -4317,54 +4385,67 @@ mod tests {
         use super::{check_suite_serial as check, SuiteSerialError as E};
 
         // Healthy, on both shapes of suite.
-        let amd64 = check(&healthy_log(55, 0, 0), 55).expect("healthy amd64 log");
+        let amd64 = check(&healthy_log(55, 0, 0), &spec(55)).expect("healthy amd64 log");
         assert_eq!((amd64.ran(), amd64.total), (55, 55));
-        let arm64 = check(&healthy_log(54, 0, 1), 55).expect("healthy aarch64 log");
+        let arm64 = check(&healthy_log(54, 0, 1), &spec(55)).expect("healthy aarch64 log");
         assert_eq!((arm64.ran(), arm64.arch_only), (54, 1));
 
         // Step (1) wins even when everything after it looks perfect — the "prints FATAL
         // and exits 3" mutation.
         let fatal = healthy_log(55, 0, 0).replace("[PASS] test_7\n", "[PASS] test_7\n  FATAL — halting CPU\n");
-        assert_eq!(check(&fatal, 55), Err(E::Fatal("FATAL — halting CPU")));
+        assert_eq!(check(&fatal, &spec(55)), Err(E::Fatal("FATAL — halting CPU")));
         let selftest = format!("[selftest] user-as: FAIL — no frame\n{}", healthy_log(55, 0, 0));
-        assert_eq!(check(&selftest, 55), Err(E::Fatal("[selftest] user-as: FAIL")));
+        assert_eq!(check(&selftest, &spec(55)), Err(E::Fatal("[selftest] user-as: FAIL")));
 
         // Truncated: ten tests ran, the summary still says 55 total. Exit code would be 3.
         let truncated = "[PASS] test_0\n".repeat(10)
             + "  Results: 10 passed, 0 failed, 0 skipped, 0 arch-only, 55 total\n";
-        assert!(matches!(check(&truncated, 55), Err(E::Inconsistent(m)) if m.contains("truncated")));
+        assert!(matches!(check(&truncated, &spec(55)), Err(E::Inconsistent(m)) if m.contains("truncated")));
 
         // The summary claims more passes than the log shows.
         let liar = healthy_log(55, 0, 0).replacen("[PASS] test_3\n", "", 1);
-        assert!(matches!(check(&liar, 55), Err(E::Inconsistent(m)) if m.contains("disagree")));
+        assert!(matches!(check(&liar, &spec(55)), Err(E::Inconsistent(m)) if m.contains("disagree")));
 
         // Built from a different source than the one on disk.
-        assert!(matches!(check(&healthy_log(55, 0, 0), 56), Err(E::Inconsistent(m)) if m.contains("SUITE_SIZE")));
+        assert!(matches!(check(&healthy_log(55, 0, 0), &spec(56)), Err(E::Inconsistent(m)) if m.contains("SUITE_SIZE")));
 
         // The two re-balancing moves, seen at execution: a new skip, a second arch-only.
-        assert!(matches!(check(&healthy_log(54, 1, 0), 55), Err(E::Inconsistent(m)) if m.contains("skipped")));
-        assert!(matches!(check(&healthy_log(53, 0, 2), 55), Err(E::Inconsistent(m)) if m.contains("arch-only")));
+        assert!(matches!(check(&healthy_log(54, 1, 0), &spec(55)), Err(E::Inconsistent(m)) if m.contains("skipped")));
+        assert!(matches!(check(&healthy_log(53, 0, 2), &spec(55)), Err(E::Inconsistent(m)) if m.contains("arch-only")));
 
         // A real failure is reported as one, with its count.
         let failed = healthy_log(54, 0, 0).replace("54 passed, 0 failed", "54 passed, 1 failed")
             .replace("54 total", "55 total")
             + "[FAIL] test_x: broke\n";
-        assert_eq!(check(&failed, 55), Err(E::TestsFailed(1)));
+        assert_eq!(check(&failed, &spec(55)), Err(E::TestsFailed(1)));
 
         // No results line at all: the suite never finished.
-        assert_eq!(check("[PASS] test_0\n[PASS] test_1\n", 55), Err(E::NoResults));
+        assert_eq!(check("[PASS] test_0\n[PASS] test_1\n", &spec(55)), Err(E::NoResults));
 
         // Format drift is drift, not a pass and not "no results".
         let drift = healthy_log(55, 0, 0).replace("arch-only", "archonly");
-        assert!(matches!(check(&drift, 55), Err(E::Inconsistent(m)) if m.contains("parse")));
+        assert!(matches!(check(&drift, &spec(55)), Err(E::Inconsistent(m)) if m.contains("parse")));
 
         // Two runs in one log.
         let twice = healthy_log(55, 0, 0) + &healthy_log(55, 0, 0);
-        assert!(matches!(check(&twice, 55), Err(E::Inconsistent(_))));
+        assert!(matches!(check(&twice, &spec(55)), Err(E::Inconsistent(_))));
 
-        // The 9.2 tripwire: a RAN/RECOVERED line nobody reads fails the run.
-        let ran = healthy_log(55, 0, 0) + "[test] RAN: 55 RECOVERED: 0\n";
-        assert!(matches!(check(&ran, 55), Err(E::Inconsistent(m)) if m.contains("does not check it yet")));
+        // M1(d): the RAN/RECOVERED line. Missing, disagreeing with the results line, or
+        // reporting any recovery count but the expected one — fewer (a provocation that
+        // provoked nothing) or more (a storm, or an unexpected fault) — all fail.
+        let no_ran = healthy_log(55, 0, 0).replace("[test] RAN: 55 RECOVERED: 2\n", "");
+        assert!(matches!(check(&no_ran, &spec(55)), Err(E::Inconsistent(m)) if m.contains("no `[test] RAN")));
+        let ran_off = healthy_log(55, 0, 0).replace("RAN: 55", "RAN: 54");
+        assert!(matches!(check(&ran_off, &spec(55)), Err(E::Inconsistent(m)) if m.contains("RAN: 54")));
+        for wrong in ["RECOVERED: 1", "RECOVERED: 3"] {
+            let log = healthy_log(55, 0, 0).replace("RECOVERED: 2", wrong);
+            assert!(
+                matches!(check(&log, &spec(55)), Err(E::Inconsistent(m)) if m.contains(wrong)),
+                "{wrong} must fail"
+            );
+        }
+        let garbled = healthy_log(55, 0, 0).replace("RECOVERED: 2", "RECOVERED:2");
+        assert!(matches!(check(&garbled, &spec(55)), Err(E::Inconsistent(m)) if m.contains("parse")));
     }
 
     /// Every self-test verdict line the kernel can print is a [`super::FATAL_SIGNATURES`]

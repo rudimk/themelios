@@ -754,6 +754,25 @@ impl AddressSpace {
             kernel_root
         );
 
+        // Never free a tree the CPU is still walking (Phase 9.2). The task that owned this
+        // space is dead, but switching from it to a kernel task leaves its root installed
+        // (CR3 on x86, TTBR0 on aarch64) — `schedule()` only installs roots, it never
+        // removes one. Before 9.2 every exit path had this hazard and survived it by luck:
+        // the freed frames still held valid tables until something reused them. The
+        // fault reaper made it the common case, so it is closed here, for every caller.
+        //
+        // SAFETY: on x86 the kernel root maps all kernel code identically (shared upper
+        // half); on aarch64 the kernel runs from TTBR1 and parking TTBR0 removes only
+        // the low half, which belongs to the space being destroyed.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            paging::release_user_root(self.root_phys.as_u64(), kernel_root)
+        };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            paging::release_user_root(self.root_phys.as_u64())
+        };
+
         // SAFETY: our root is a valid, HHDM-reachable table; we only read it to find
         // the frames to release.
         let root: &PageTable = unsafe { &*self.root_phys.as_ptr::<PageTable>() };

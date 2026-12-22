@@ -13,7 +13,7 @@ ThemeliOS development is organized into phases. Each phase builds on the previou
 | **6** | Management API (Docker-compatible) | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port | Complete (ring-0 core) |
 | **8** | aarch64 parity (EL0, storage, net, containers) | Complete — parity reached |
-| **9** | Testing and benchmarks | In progress — 9.1 done (harness verdict chain + ratchet) |
+| **9** | Testing and benchmarks | In progress — 9.1–9.2 done (harness verdict chain; userspace fault kills the task) |
 | **10** | Kubernetes worker node | Not started |
 | **11** | GPU support across clouds | Not started |
 | **12** | Production operations (observability, updates) | Not started |
@@ -405,7 +405,7 @@ VMBus), so none of Phase 8's virtio work runs on any of them; and `qemu-system-a
 -M sbsa-ref` — GICv3, ACPI, TF-A + EDK2 firmware, no virtio at all, an entirely different
 memory map — is a genericity test costing a firmware image rather than hardware.
 
-## Phase 9 — Testing and benchmarks (In progress — 9.1 done)
+## Phase 9 — Testing and benchmarks (In progress — 9.1–9.2 done)
 
 **Goal**: Comprehensive test suite and performance benchmarks to validate the OS works correctly end-to-end.
 

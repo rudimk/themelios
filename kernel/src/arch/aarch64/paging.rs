@@ -715,6 +715,43 @@ pub fn current_root() -> u64 {
     read_ttbr1() & ADDR_MASK
 }
 
+/// The user root currently installed in `TTBR0_EL1` (ASID bits masked), or 0 if parked.
+///
+/// Used by [`release_user_root`] to decide whether a space about to be freed is the one
+/// the CPU would still walk.
+#[inline]
+pub fn current_user_root() -> u64 {
+    let ttbr0: u64;
+    // SAFETY: reading a translation base register has no side effects at EL1.
+    unsafe { asm!("mrs {0}, TTBR0_EL1", out(reg) ttbr0, options(nomem, nostack, preserves_flags)) };
+    ttbr0 & ADDR_MASK
+}
+
+/// Stop translating through `root_phys` if it is the installed user root (Phase 9.2).
+///
+/// `AddressSpace::destroy` calls this before freeing a user tree. Switching *away* from a
+/// dead task to a kernel task never touches `TTBR0_EL1` — `schedule()` installs a root
+/// only for a task that has one — so the dead task's tree is normally still installed
+/// when its process is torn down. Freeing it there leaves the walker pointed at frames the
+/// allocator is about to hand out again; nothing faults until one is reused as something
+/// else, and then the low half translates through garbage.
+///
+/// Parks the regime exactly as [`activate`] does (`TTBR0_EL1 = 0`, `TCR_EL1.EPD0` set,
+/// full invalidation), by re-activating the current kernel root. The next task with a user
+/// space re-enables it in [`activate_user`].
+///
+/// # Safety
+///
+/// Must run at EL1 with no EL0 code depending on the low half until the next
+/// `activate_user` — true for its one caller, which is tearing that space down.
+pub unsafe fn release_user_root(root_phys: u64) {
+    if current_user_root() == root_phys & ADDR_MASK {
+        // SAFETY: re-activating the live kernel root maps the running code identically;
+        // its only other effect is parking TTBR0, which is the point.
+        unsafe { activate(current_root()) };
+    }
+}
+
 /// Install a user address space in `TTBR0_EL1` under `asid`, and enable TTBR0 walks.
 ///
 /// ## What the ASID buys, and the one case where it costs

@@ -537,6 +537,13 @@ pub fn kmain_aarch64(
     // one pass frees everything already dead and the second covers anything that died
     // during the first. Boot self-tests should not hand the system to the next stage
     // with accounting still in flight.
+    // The reaper task for fault-killed processes (Phase 9.2). Here rather than beside
+    // `process::init` as on x86, because everything between the two is a boot self-test
+    // that counts scheduler slices or frames, and none of them can create a userspace
+    // process for it to reap. Before the drain below, so its first run — which blocks
+    // immediately — is not left to land inside the suite.
+    crate::fault::init();
+
     for _ in 0..2 {
         crate::sched::yield_now();
     }
