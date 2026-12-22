@@ -906,28 +906,27 @@ const SHELL_DRIVE: &[(&str, &str)] = &[
     // worth proving here — `mod container` is live on the path a human uses, not merely
     // linked.
     //
-    // **`run` is deliberately NOT driven, and the reason is a defect this smoke found.**
-    // The demo image's `/init` is `embedded::LINUX_SMOKE` (`container::demo_bundle`), a
-    // Phase 5.1 *test payload* that reports its result by writing to a page the kernel maps
-    // at `0x0600_0000` and uses `0x0600_0800` as its TLS base. `test_linux_exec` and
-    // `test_container_run` map a `SharedRegion` there before launching it; the `run` shell
-    // command does not, because nothing told it to. So `/init` faults immediately —
-    // measured, with `FAR_EL1 = 0x0000_0000_0600_0800`, a translation fault at exactly
-    // that address, from `ELR_EL1 = 0x0021_01a4` inside the payload's own `_start`.
+    // **`run`, driven since Phase 9.3, and it used to halt the machine.** The demo image's
+    // `/init` is `embedded::LINUX_SMOKE` (`container::demo_bundle`), a Phase 5.1 *test
+    // payload* that reports its result by writing to a page the kernel maps at
+    // `0x0600_0000`, using `0x0600_0800` as its TLS base. The suite's tests map a
+    // `SharedRegion` there first; `run` does not, so `/init` faults on its first store.
+    // 8.10 measured it: `FAR_EL1 = 0x0000_0000_0600_0800`, a translation fault from
+    // `ELR_EL1 = 0x0021_01a4` inside the payload's `_start`. Before 9.2 that fault halted
+    // the node on both architectures, so this smoke could not drive `run` at all.
     //
-    // It then takes the machine down, and **on both architectures**: aarch64's 7.2 handler
-    // treats an unhandled data abort from a lower EL as fatal, and x86's `idt.rs` treats
-    // every exception but `#BP` the same way *without testing whether the fault came from
-    // ring 3* ("FATAL — halting CPU"). So `run` has been unusable from the shell since
-    // Phase 5 on amd64 too, unnoticed because no amd64 shell smoke exists — a gap CLAUDE.md
-    // has recorded since 8.7.
+    // Since 9.2 the task is killed instead. Since 9.3 the kill is reported: the reaper
+    // records exit status 139 through `process::record_exit`, and `run` now waits on the
+    // registry row rather than the process slot the reaper removes. So the line asserted
+    // here is the node surviving a fault raised interactively, on the path a person
+    // uses. The demo image still needs a payload that is a program rather than a test
+    // fixture; until it has one, 139 is the honest answer.
     //
-    // Two separable problems, neither of them 8.10's to fix and both now measured rather
-    // than suspected: the demo image needs a payload that is a program instead of a test
-    // fixture, and neither architecture recovers from a userspace fault by killing the
-    // process. The container runtime itself is proven on ARM by `test_container_run`,
-    // which is the plan's acceptance criterion and does pass.
+    // The marker is not in the typed line, so the echo cannot satisfy it. `ps` comes
+    // first so its "No containers." still holds, and `run` is last, so a regression that
+    // halted the node would fail on this step rather than on a later one.
     ("ps", "No containers."),
+    ("run", "exited with code 139"),
 ];
 
 /// Serial-log signatures that fail a run **whatever else the log says** — step (1) of the
@@ -1109,12 +1108,12 @@ impl std::fmt::Display for SuiteSerialError {
 }
 
 /// Smallest `SUITE_SIZE` the source may declare: the Phase 8 result (55), plus 9.2's
-/// `test_userspace_fault_kills_task`.
+/// `test_userspace_fault_kills_task` and 9.3's two teardown tests.
 ///
 /// The kernel's own `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assertion **re-balances**:
 /// lower `SUITE_SIZE` along with `TESTS` and it still holds. Raising this is how a phase
 /// that adds tests locks them in; lowering it needs a reason in the commit that does it.
-const RATCHET_MIN_SUITE_SIZE: usize = 56;
+const RATCHET_MIN_SUITE_SIZE: usize = 58;
 
 /// Most entries either `SKIPPED` list may hold. Zero since 8.10 reached parity.
 ///

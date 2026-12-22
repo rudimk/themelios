@@ -236,7 +236,24 @@ pub fn thread_exit(code: u64) -> ! {
         let _ = copy_to_user(clear, &0u32.to_le_bytes());
         futex_wake(pid, clear, 1);
     }
-    crate::println!("[linux] thread exit: task {} code {}", sched::current_task_id(), code);
+    let me = sched::current_task_id();
+    crate::println!("[linux] thread exit: task {} code {}", me, code);
+    // Drop this thread from the process's task list (Phase 9.3), the first caller of
+    // `remove_task_from_process`. Without it, `exit_group` and `destroy_process` go on
+    // iterating the ids of tasks already dead.
+    let owner = sched::current_process_id();
+    process::remove_task_from_process(owner, me);
+    // **If this was the last live thread, the process has exited** (Phase 9.3). Linux's
+    // `exit` (60 on x86_64, 93 on aarch64) ends the process when the last thread calls it.
+    // This path used to record nothing, so a single-threaded program that exits with
+    // `exit` rather than `exit_group` was another source of `running` zombie rows,
+    // through the same hole as the `exit_group` one.
+    let others_alive = process::task_ids(owner).into_iter().any(|t| {
+        !matches!(sched::task_state(t), None | Some(sched::task::TaskState::Dead))
+    });
+    if !others_alive {
+        process::record_exit(owner, code);
+    }
     // Undo the syscall entry's per-CPU-base swap by hand — the exit stub never runs.
     // Arch-neutral since 8.8; a no-op on aarch64, which has nothing to undo.
     // SAFETY: one call, on a path that entered through the syscall stub and does not
@@ -257,8 +274,10 @@ pub fn exit_group(code: u64) -> ! {
             sched::kill_task(tid);
         }
     }
-    // Record the process exit status so a waiter (e.g. `run`) can report it.
-    process::set_exit_code(pid, code);
+    // Record the exit everywhere it is reported, the container registry included (9.3).
+    // Recording only the process table is what left `docker ps` showing exited
+    // containers as `running`.
+    process::record_exit(pid, code);
     crate::println!("[linux] exit_group: task {} code {}", me, code);
     // As `thread_exit` above: undo the entry swap, since this path does not return
     // through the exit stub. Arch-neutral since 8.8.
