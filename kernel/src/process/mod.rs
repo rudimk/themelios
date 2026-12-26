@@ -96,13 +96,8 @@ pub struct Process {
     /// number — decides the table.
     pub personality: Personality,
 
-    /// Current program break for the Linux `brk` syscall (Phase 5.1). The heap
-    /// grows upward from [`LINUX_BRK_BASE`]; 0 until the first `brk`.
-    pub brk: u64,
-
-    /// Next free virtual address for anonymous Linux `mmap` (Phase 5.1). A simple
-    /// upward bump allocator from [`LINUX_MMAP_BASE`]; 0 until first use.
-    pub mmap_next: u64,
+    /// The Linux `brk` heap and anonymous `mmap` bookkeeping (Phase 5.1).
+    pub linux_mem: LinuxMem,
 
     /// The VFS mount id serving this Linux process's root filesystem (Phase 5.2).
     /// Linux syscalls carry paths, not capabilities — so a container's isolation
@@ -167,6 +162,32 @@ pub const LINUX_BRK_BASE: u64 = 0x0000_0002_0000_0000; // 8 GiB
 /// Base of the anonymous Linux `mmap` region. Grows upward, below the stack.
 pub const LINUX_MMAP_BASE: u64 = 0x0000_0001_0000_0000; // 4 GiB
 
+/// What a process has taken through Linux `brk` and anonymous `mmap`.
+#[derive(Debug, Clone, Copy)]
+pub struct LinuxMem {
+    /// The program break: the end of the heap that `brk` hands out.
+    pub brk: u64,
+    /// The end of the pages mapped for the heap. Page-aligned, and never moves down: a
+    /// shrinking `brk` lowers `brk` alone and leaves the pages in place.
+    pub brk_top: u64,
+    /// Next free address for `mmap`, a simple upward bump allocator.
+    pub mmap_next: u64,
+    /// Pages mapped by both together, held to a per-process limit.
+    pub anon_pages: u64,
+}
+
+impl LinuxMem {
+    /// A process that has asked for nothing yet.
+    const fn new() -> Self {
+        Self {
+            brk: LINUX_BRK_BASE,
+            brk_top: LINUX_BRK_BASE,
+            mmap_next: LINUX_MMAP_BASE,
+            anon_pages: 0,
+        }
+    }
+}
+
 /// The global process table, protected by an interrupt-disabling mutex.
 ///
 /// Indexed by PID (ProcessId::as_usize()). Slots are `None` for destroyed
@@ -216,8 +237,7 @@ pub fn init() {
         state: ProcessState::Running,
         user_entry: None,
         personality: Personality::Native,
-        brk: 0,
-        mmap_next: 0,
+        linux_mem: LinuxMem::new(),
         rootfs_mount: None,
         rootfs_base: None,
         cwd: String::from("/"),
@@ -288,8 +308,7 @@ pub fn create_process(name: &str, parent_cspace: Option<&mut CSpace>) -> (Proces
             state: ProcessState::Running,
             user_entry: None,
             personality: Personality::Native,
-            brk: 0,
-            mmap_next: 0,
+            linux_mem: LinuxMem::new(),
             rootfs_mount: None,
             rootfs_base: None,
             cwd: String::from("/"),
@@ -409,41 +428,20 @@ pub fn set_personality(pid: ProcessId, personality: Personality) {
     }
 }
 
-/// Read a process's current program break (`brk`), or 0 if unset/not found.
-pub fn get_brk(pid: ProcessId) -> u64 {
+/// Read a process's Linux memory bookkeeping, or `None` if there is no such process.
+pub fn linux_mem(pid: ProcessId) -> Option<LinuxMem> {
     let table = PROCESS_TABLE.lock();
-    table
-        .processes
-        .get(pid.as_usize())
-        .and_then(|slot| slot.as_ref())
-        .map(|proc| proc.brk)
-        .unwrap_or(0)
+    table.processes.get(pid.as_usize()).and_then(|slot| slot.as_ref()).map(|proc| proc.linux_mem)
 }
 
-/// Set a process's current program break.
-pub fn set_brk(pid: ProcessId, brk: u64) {
+/// Replace a process's Linux memory bookkeeping.
+///
+/// A read, some mapping, then this write is one step as far as other threads are concerned:
+/// `brk` and `mmap` run with interrupts masked, as every syscall that does not block does.
+pub fn set_linux_mem(pid: ProcessId, mem: LinuxMem) {
     let mut table = PROCESS_TABLE.lock();
     if let Some(Some(proc)) = table.processes.get_mut(pid.as_usize()) {
-        proc.brk = brk;
-    }
-}
-
-/// Read a process's next anonymous-`mmap` address, or 0 if unset/not found.
-pub fn get_mmap_next(pid: ProcessId) -> u64 {
-    let table = PROCESS_TABLE.lock();
-    table
-        .processes
-        .get(pid.as_usize())
-        .and_then(|slot| slot.as_ref())
-        .map(|proc| proc.mmap_next)
-        .unwrap_or(0)
-}
-
-/// Set a process's next anonymous-`mmap` address (the bump-allocator cursor).
-pub fn set_mmap_next(pid: ProcessId, next: u64) {
-    let mut table = PROCESS_TABLE.lock();
-    if let Some(Some(proc)) = table.processes.get_mut(pid.as_usize()) {
-        proc.mmap_next = next;
+        proc.linux_mem = mem;
     }
 }
 
