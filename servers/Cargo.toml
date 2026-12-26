@@ -23,6 +23,7 @@ members = [
     "ext2-server",
     "fstest-client",
     "net-server",
+    "cap-probe",
 ]
 
 # Servers are freestanding ring-3 binaries: abort on panic (no unwinder), and

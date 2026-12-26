@@ -326,6 +326,7 @@ const SERVER_BINARIES: &[&str] = &[
     "ext2-server",
     "fstest-client",
     "net-server",
+    "cap-probe",
 ];
 
 /// The seven detached smoke crates, built as real ELFs rather than flat binaries.
@@ -3828,7 +3829,7 @@ fn render_manifest(out_dir: &Path, kernel_target: &str) -> String {
 ///
 /// Deliberately builds rather than checking whatever is lying in `target/`: a manifest
 /// check that passes because nothing was rebuilt is worth nothing. This is the check that
-/// covers the seven flat `.bin` servers, which have no ELF header for `elf_machine` to
+/// covers the eight flat `.bin` servers, which have no ELF header for `elf_machine` to
 /// read — the per-arch directory keeps the architectures apart structurally, and this
 /// keeps their *contents* honest.
 ///
@@ -4060,9 +4061,9 @@ mod tests {
                 elfs,
                 "{target}"
             );
-            // The seven flat servers are the same on both: they are `libthemelios`
+            // The eight flat servers are the same on both: they are `libthemelios`
             // consumers and nothing about them is architecture-specific.
-            assert_eq!(staged.iter().filter(|(_, is_elf)| !*is_elf).count(), 7, "{target}");
+            assert_eq!(staged.iter().filter(|(_, is_elf)| !*is_elf).count(), 8, "{target}");
         }
     }
 

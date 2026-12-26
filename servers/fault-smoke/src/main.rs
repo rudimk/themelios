@@ -7,6 +7,8 @@
 //! | `argv[1]`        | what it does                         | amd64      | aarch64 `ESR.EC` |
 //! |------------------|--------------------------------------|------------|------------------|
 //! | `exit`           | plain `exit(42)`, no fault           | -          | -                |
+//! | `spin`           | `sched_yield` forever                | -          | -                |
+//! | `first-exits`    | main thread exits, its sibling lives | -          | -                |
 //! | `memory`         | hostile `brk` / `mmap` / `writev`, no fault | -   | -                |
 //! | `store-unmapped` | store to [`UNMAPPED_VADDR`]          | `#PF` (14) | `0x24`           |
 //! | `read-kernel`    | load from [`KERNEL_VADDR`]           | `#PF` (14) | `0x24`           |
@@ -91,9 +93,11 @@ const MODE_EXEC_STACK: u64 = 5;
 const MODE_UNDEFINED: u64 = 6;
 const MODE_PRIVILEGED: u64 = 7;
 const MODE_MEMORY: u64 = 8;
+const MODE_SPIN: u64 = 9;
+const MODE_FIRST_EXITS: u64 = 10;
 
 /// Every mode name, NUL-terminated as `argv` strings are, with its id.
-static MODES: [(&[u8], u64); 8] = [
+static MODES: [(&[u8], u64); 10] = [
     (b"exit\0", MODE_EXIT),
     (b"store-unmapped\0", MODE_STORE_UNMAPPED),
     (b"read-kernel\0", MODE_READ_KERNEL),
@@ -102,6 +106,8 @@ static MODES: [(&[u8], u64); 8] = [
     (b"undefined\0", MODE_UNDEFINED),
     (b"privileged\0", MODE_PRIVILEGED),
     (b"memory\0", MODE_MEMORY),
+    (b"spin\0", MODE_SPIN),
+    (b"first-exits\0", MODE_FIRST_EXITS),
 ];
 
 /// Map `argv[1]` to a mode id, or 0 if it is missing or unknown.
@@ -221,6 +227,15 @@ extern "C" fn memory_calls() -> u64 {
     EXIT_MODE_STATUS
 }
 
+/// Make a page of memory and return its top, for the `first-exits` mode's second thread.
+#[no_mangle]
+extern "C" fn sibling_stack() -> u64 {
+    syscall(nr::SYS_MMAP, [0, 0x1000, 3, 0x22]) + 0x1000
+}
+
+/// `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD`: a plain thread.
+const THREAD_FLAGS: u64 = 0x10F00;
+
 // x86_64. The dispatcher leaves the mode id in `rax`; each provocation, if it survives,
 // falls into label 90, which reports that nothing faulted.
 #[cfg(target_arch = "x86_64")]
@@ -246,6 +261,10 @@ core::arch::global_asm!(
     "    je   70f",
     "    cmp  rax, {m_mem}",
     "    je   80f",
+    "    cmp  rax, {m_spin}",
+    "    je   85f",
+    "    cmp  rax, {m_first}",
+    "    je   86f",
     "    mov  edi, {st_unknown}",
     "    jmp  91f",
 
@@ -291,6 +310,25 @@ core::arch::global_asm!(
     "    mov  rdi, rax",
     "    jmp  91f",
 
+    // ---- spin: alive until somebody kills it. Also where the sibling below ends up ----
+    "85: mov  eax, {nr_yield}",
+    "    syscall",
+    "    jmp  85b",
+
+    // ---- first-exits: the parent exits, the child (rax = 0) spins ----
+    "86: call {stack}",
+    "    mov  rsi, rax",
+    "    mov  edi, {thread_flags}",
+    "    xor  edx, edx",
+    "    xor  r10d, r10d",
+    "    xor  r8d, r8d",
+    "    mov  eax, {nr_clone}",
+    "    syscall",
+    "    test rax, rax",
+    "    jz   85b",
+    "    js   90f",                  // no thread was made: report that nothing happened
+    "    jmp  10b",
+
     // ---- nothing faulted ----
     "90: mov  edi, {st_no_fault}",
     "91: mov  eax, {nr_exit_group}",
@@ -298,6 +336,10 @@ core::arch::global_asm!(
     "1:  jmp  1b",                   // never reached
     select = sym select_mode,
     memory = sym memory_calls,
+    stack = sym sibling_stack,
+    thread_flags = const THREAD_FLAGS,
+    nr_yield = const nr::SYS_SCHED_YIELD,
+    nr_clone = const nr::SYS_CLONE,
     m_exit = const MODE_EXIT,
     m_store = const MODE_STORE_UNMAPPED,
     m_read = const MODE_READ_KERNEL,
@@ -306,6 +348,8 @@ core::arch::global_asm!(
     m_undef = const MODE_UNDEFINED,
     m_priv = const MODE_PRIVILEGED,
     m_mem = const MODE_MEMORY,
+    m_spin = const MODE_SPIN,
+    m_first = const MODE_FIRST_EXITS,
     st_exit = const EXIT_MODE_STATUS,
     st_unknown = const UNKNOWN_MODE_STATUS,
     st_no_fault = const NO_FAULT_STATUS,
@@ -339,6 +383,10 @@ core::arch::global_asm!(
     "    b.eq 70f",
     "    cmp  x0, {m_mem}",
     "    b.eq 80f",
+    "    cmp  x0, {m_spin}",
+    "    b.eq 85f",
+    "    cmp  x0, {m_first}",
+    "    b.eq 86f",
     "    mov  x0, {st_unknown}",
     "    b    91f",
 
@@ -389,6 +437,24 @@ core::arch::global_asm!(
     "80: bl   {memory}",
     "    b    91f",
 
+    // ---- spin: alive until somebody kills it. Also where the sibling below ends up ----
+    "85: mov  x8, {nr_yield}",
+    "    svc  #0",
+    "    b    85b",
+
+    // ---- first-exits: the parent exits, the child (x0 = 0) spins ----
+    "86: bl   {stack}",
+    "    mov  x1, x0",
+    "    ldr  x0, ={thread_flags}",
+    "    mov  x2, xzr",
+    "    mov  x3, xzr",
+    "    mov  x4, xzr",
+    "    mov  x8, {nr_clone}",
+    "    svc  #0",
+    "    cbz  x0, 85b",
+    "    tbnz x0, #63, 90f",         // no thread was made: report that nothing happened
+    "    b    10b",
+
     // ---- nothing faulted ----
     "90: mov  x0, {st_no_fault}",
     "91: mov  x8, {nr_exit_group}",
@@ -396,6 +462,10 @@ core::arch::global_asm!(
     "1:  b    1b",                   // never reached
     select = sym select_mode,
     memory = sym memory_calls,
+    stack = sym sibling_stack,
+    thread_flags = const THREAD_FLAGS,
+    nr_yield = const nr::SYS_SCHED_YIELD,
+    nr_clone = const nr::SYS_CLONE,
     m_exit = const MODE_EXIT,
     m_store = const MODE_STORE_UNMAPPED,
     m_read = const MODE_READ_KERNEL,
@@ -404,6 +474,8 @@ core::arch::global_asm!(
     m_undef = const MODE_UNDEFINED,
     m_priv = const MODE_PRIVILEGED,
     m_mem = const MODE_MEMORY,
+    m_spin = const MODE_SPIN,
+    m_first = const MODE_FIRST_EXITS,
     st_exit = const EXIT_MODE_STATUS,
     st_unknown = const UNKNOWN_MODE_STATUS,
     st_no_fault = const NO_FAULT_STATUS,

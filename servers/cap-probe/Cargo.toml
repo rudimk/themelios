@@ -1,0 +1,13 @@
+[package]
+name = "cap-probe"
+version = "0.1.0"
+edition = "2021"
+
+# A ring-3 program that makes whichever capability-checked syscall the kernel test names,
+# with whichever handle it is given, and replies with the raw result (Phase 9.5).
+[[bin]]
+name = "cap-probe"
+path = "src/main.rs"
+
+[dependencies]
+libthemelios = { path = "../libthemelios" }
