@@ -49,6 +49,9 @@ const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
 const ENOSYS: i64 = 38;
 
+/// The most buffers one `writev` may name, as on Linux.
+const IOV_MAX: u64 = 1024;
+
 /// Encode `-errno` as the `u64` the caller reads back in `rax`.
 fn err(e: i64) -> u64 {
     (-e) as u64
@@ -218,6 +221,10 @@ pub(super) fn console_write(bytes: &[u8]) {
 fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> u64 {
     if fd != 1 && fd != 2 {
         return err(EBADF);
+    }
+    // Linux's own limit. It also keeps `count * 16` below from overflowing.
+    if iovcnt > IOV_MAX {
+        return err(EINVAL);
     }
     let count = iovcnt as usize;
     // Each iovec is { iov_base: u64, iov_len: u64 } (16 bytes).
