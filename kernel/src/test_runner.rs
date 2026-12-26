@@ -6880,10 +6880,11 @@ fn test_dead_processes_leave_no_frames() -> Result<(), &'static str> {
         process::destroy_process(pid);
         Ok(())
     };
-    // A dead task's stack is freed by a later `schedule()`, so let a few happen first.
+    // A dead task's stack is freed by a later `schedule()`, so let a few happen first. Frames
+    // the kernel heap has taken are added back, since it grows by itself and never shrinks.
     let settled = || {
         let _ = wait_ticks(5, || false);
-        free_frame_count()
+        free_frame_count() + crate::mm::heap::total_size() / crate::mm::PAGE_SIZE as usize
     };
 
     round()?;
