@@ -449,6 +449,16 @@ fn test_boot() -> Result<(), &'static str> {
 /// 3. Frames can be deallocated
 /// 4. Free count decreases on alloc and increases on dealloc
 fn test_frame_allocator() -> Result<(), &'static str> {
+    // Masked, because the counts below are compared exactly and `schedule()` frees the stacks
+    // of tasks that died earlier. Without this the result depends on which test ran before.
+    crate::arch::irq::disable();
+    let result = check_frame_allocator();
+    crate::arch::irq::enable();
+    result
+}
+
+/// The body of [`test_frame_allocator`]. Interrupts must be masked.
+fn check_frame_allocator() -> Result<(), &'static str> {
     use crate::mm;
 
     let initial_free = mm::frame::free_frame_count();
