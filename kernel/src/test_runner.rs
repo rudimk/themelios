@@ -162,6 +162,8 @@ static TESTS: &[TestCase] = &[
     // Phase 9.3.
     TestCase { name: "test_container_fault_reports_exit", func: test_container_fault_reports_exit },
     TestCase { name: "test_killed_task_leaves_no_ipc_waiter", func: test_killed_task_leaves_no_ipc_waiter },
+    // Phase 9.4.
+    TestCase { name: "test_last_thread_exit_is_recorded", func: test_last_thread_exit_is_recorded },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -287,7 +289,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 58;
+const SUITE_SIZE: usize = 59;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -6337,5 +6339,71 @@ fn test_killed_task_leaves_no_ipc_waiter() -> Result<(), &'static str> {
         return Err("a receiver is still queued after both were accounted for");
     }
     ipc::destroy_endpoint(ep);
+    Ok(())
+}
+
+// ============================================================
+//  Phase 9.4 — the fault-payload pipeline
+// ============================================================
+
+/// A process whose last thread calls plain `exit`, not `exit_group`, is recorded as
+/// exited, in the process table and in the container registry.
+///
+/// `thread_exit` got this branch in 9.3, and no payload could reach it: every other smoke
+/// binary ends with `exit_group`, and the only threads that call plain `exit`
+/// (threads-smoke's children) do so while their parent is alive. `fault-smoke`'s `exit` mode is a
+/// single-threaded `exit(42)`. Without the branch, a container like that sits at `running`
+/// in `docker ps` forever.
+///
+/// It is run as a container, from an image whose `Cmd` supplies the mode, so this is also
+/// the end-to-end proof that `argv[1]` reaches the payload from an image config. The
+/// status must be exactly 42: `fault-smoke` exits with 64 when it is given no mode it
+/// knows, and with 65 when a provocation did not fault.
+fn test_last_thread_exit_is_recorded() -> Result<(), &'static str> {
+    use crate::container::{self, registry::{self, ContainerState}};
+    use crate::process::{self, embedded};
+
+    /// `EXIT_MODE_STATUS` in `servers/fault-smoke`.
+    const EXIT_MODE_STATUS: u64 = 42;
+    const ID: &str = "last-thread-exit";
+
+    let mount = bring_up_ext2_mount("ext2-disk-lastexit", "ext2-lastexit")?;
+    let layer = make_tar(&[("init", embedded::FAULT_SMOKE, b'0')]);
+    let config = br#"{"config":{"Entrypoint":["/init"],"Cmd":["exit"],"WorkingDir":"/"}}"#;
+    let manifest = br#"[{"Config":"config.json","Layers":["layer.tar"]}]"#;
+    let bundle = make_tar(&[
+        ("manifest.json", manifest, b'0'),
+        ("config.json", config, b'0'),
+        ("layer.tar", &layer, b'0'),
+    ]);
+    let pid = container::create(&bundle, mount).map_err(|_| "container::create failed")?;
+
+    // The row is `Running` *before* the task starts. The other order would let a payload
+    // this short exit first and have its `Exited` overwritten.
+    registry::insert_test_meta_for(ID, ID, "fault-smoke", ContainerState::Running, pid);
+    container::start(pid);
+
+    // Only the kernel's exit path writes either record; nothing here helps it along.
+    let recorded = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || {
+        matches!(registry::lookup(ID).map(|m| m.state), Some(ContainerState::Exited(_)))
+    });
+    let row = registry::lookup(ID).map(|m| m.state);
+    let status = process::exit_status(pid);
+    process::destroy_process(pid);
+    registry::remove(ID);
+
+    if !recorded {
+        return Err("the last thread called plain `exit` and the container is still running");
+    }
+    match row {
+        Some(ContainerState::Exited(EXIT_MODE_STATUS)) => {}
+        Some(ContainerState::Exited(64)) => {
+            return Err("fault-smoke did not recognise its mode (argv[1] lost?)");
+        }
+        _ => return Err("the container's exit code is not the one its last thread passed"),
+    }
+    if status != Some(EXIT_MODE_STATUS) {
+        return Err("the registry has the exit code but the process table does not");
+    }
     Ok(())
 }

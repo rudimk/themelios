@@ -1109,12 +1109,13 @@ impl std::fmt::Display for SuiteSerialError {
 }
 
 /// Smallest `SUITE_SIZE` the source may declare: the Phase 8 result (55), plus 9.2's
-/// `test_userspace_fault_kills_task` and 9.3's two teardown tests.
+/// `test_userspace_fault_kills_task`, 9.3's two teardown tests, and 9.4's
+/// `test_last_thread_exit_is_recorded`.
 ///
 /// The kernel's own `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assertion **re-balances**:
 /// lower `SUITE_SIZE` along with `TESTS` and it still holds. Raising this is how a phase
 /// that adds tests locks them in; lowering it needs a reason in the commit that does it.
-const RATCHET_MIN_SUITE_SIZE: usize = 58;
+const RATCHET_MIN_SUITE_SIZE: usize = 59;
 
 /// Most entries either `SKIPPED` list may hold. Zero since 8.10 reached parity.
 ///
