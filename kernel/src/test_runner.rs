@@ -164,6 +164,7 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_killed_task_leaves_no_ipc_waiter", func: test_killed_task_leaves_no_ipc_waiter },
     // Phase 9.4.
     TestCase { name: "test_last_thread_exit_is_recorded", func: test_last_thread_exit_is_recorded },
+    TestCase { name: "test_start_keeps_an_early_exit", func: test_start_keeps_an_early_exit },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -289,7 +290,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 59;
+const SUITE_SIZE: usize = 60;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -6346,6 +6347,19 @@ fn test_killed_task_leaves_no_ipc_waiter() -> Result<(), &'static str> {
 //  Phase 9.4 — the fault-payload pipeline
 // ============================================================
 
+/// An image whose `/init` is `fault-smoke` in its `exit` mode: a container that calls plain
+/// `exit(42)` straight away.
+fn exit_mode_bundle() -> alloc::vec::Vec<u8> {
+    let layer = make_tar(&[("init", crate::process::embedded::FAULT_SMOKE, b'0')]);
+    let config = br#"{"config":{"Entrypoint":["/init"],"Cmd":["exit"],"WorkingDir":"/"}}"#;
+    let manifest = br#"[{"Config":"config.json","Layers":["layer.tar"]}]"#;
+    make_tar(&[
+        ("manifest.json", manifest, b'0'),
+        ("config.json", config, b'0'),
+        ("layer.tar", &layer, b'0'),
+    ])
+}
+
 /// A process whose last thread calls plain `exit`, not `exit_group`, is recorded as
 /// exited, in the process table and in the container registry.
 ///
@@ -6361,21 +6375,14 @@ fn test_killed_task_leaves_no_ipc_waiter() -> Result<(), &'static str> {
 /// knows, and with 65 when a provocation did not fault.
 fn test_last_thread_exit_is_recorded() -> Result<(), &'static str> {
     use crate::container::{self, registry::{self, ContainerState}};
-    use crate::process::{self, embedded};
+    use crate::process;
 
     /// `EXIT_MODE_STATUS` in `servers/fault-smoke`.
     const EXIT_MODE_STATUS: u64 = 42;
     const ID: &str = "last-thread-exit";
 
     let mount = bring_up_ext2_mount("ext2-disk-lastexit", "ext2-lastexit")?;
-    let layer = make_tar(&[("init", embedded::FAULT_SMOKE, b'0')]);
-    let config = br#"{"config":{"Entrypoint":["/init"],"Cmd":["exit"],"WorkingDir":"/"}}"#;
-    let manifest = br#"[{"Config":"config.json","Layers":["layer.tar"]}]"#;
-    let bundle = make_tar(&[
-        ("manifest.json", manifest, b'0'),
-        ("config.json", config, b'0'),
-        ("layer.tar", &layer, b'0'),
-    ]);
+    let bundle = exit_mode_bundle();
     let pid = container::create(&bundle, mount).map_err(|_| "container::create failed")?;
 
     // The row is `Running` *before* the task starts. The other order would let a payload
@@ -6406,4 +6413,66 @@ fn test_last_thread_exit_is_recorded() -> Result<(), &'static str> {
         return Err("the registry has the exit code but the process table does not");
     }
     Ok(())
+}
+
+/// A container that exits before `docker start` has returned stays `exited`.
+///
+/// `mgmt::start` used to launch the container and only then mark it `Running`. A container
+/// that exited in between had its `Exited` overwritten, and was reported as running
+/// forever. `LET_EXIT_BEFORE_START_RETURNS` forces that interleaving on every run.
+///
+/// It also checks that a second start is refused, since the same change made claiming the
+/// `Created` state a single step.
+fn test_start_keeps_an_early_exit() -> Result<(), &'static str> {
+    use crate::cap::{CapRights, CapType, Capability};
+    use crate::container::{self, registry::{self, ContainerState}};
+    use crate::mgmt::{self, MgmtError};
+    use crate::process;
+    use core::sync::atomic::Ordering;
+
+    const ID: &str = "early-exit";
+
+    let mount = bring_up_ext2_mount("ext2-disk-earlyexit", "ext2-earlyexit")?;
+    let pid = container::create(&exit_mode_bundle(), mount).map_err(|_| "container::create failed")?;
+    registry::insert_test_meta_for(ID, ID, "fault-smoke", ContainerState::Created, pid);
+
+    let (api, _) = process::create_process("early-exit-api", None);
+    let cap = process::with_cspace_mut(api, |cs| {
+        cs.insert(Capability {
+            cap_type: CapType::Management,
+            rights: CapRights::READ | CapRights::WRITE,
+            parent: None,
+        })
+    })
+    .ok_or("no cspace")?
+    .map_err(|_| "insert management cap failed")?;
+
+    container::LET_EXIT_BEFORE_START_RETURNS.store(true, Ordering::SeqCst);
+    let started = mgmt::start(api, cap, ID);
+    container::LET_EXIT_BEFORE_START_RETURNS.store(false, Ordering::SeqCst);
+
+    let exited_first = process::exit_status(pid).is_some();
+    let state = registry::lookup(ID).map(|m| m.state);
+    let again = mgmt::start(api, cap, ID);
+    process::destroy_process(pid);
+    process::destroy_process(api);
+    registry::remove(ID);
+
+    if started.is_err() {
+        return Err("mgmt start failed");
+    }
+    if !exited_first {
+        return Err("the container had not exited when start returned (test is vacuous)");
+    }
+    match state {
+        Some(ContainerState::Exited(42)) => {}
+        Some(ContainerState::Running) => {
+            return Err("start overwrote the exit of a container that had already finished");
+        }
+        _ => return Err("the container is neither running nor exited with its own code"),
+    }
+    match again {
+        Err(MgmtError::InvalidState) => Ok(()),
+        _ => Err("a second start of the same container was not refused"),
+    }
 }

@@ -203,6 +203,22 @@ pub fn set_state(id: &str, state: ContainerState) {
     }
 }
 
+/// Move a container from `Created` to `Running`, by exact id. Returns `false`, changing
+/// nothing, if it is missing or in any other state.
+///
+/// The check and the write happen under one lock, so exactly one caller can win the right
+/// to start a container. Call it **before** spawning the container's task: see
+/// `mgmt::start`.
+pub fn claim_start(id: &str) -> bool {
+    match CONTAINERS.lock().iter_mut().find(|c| c.id == id) {
+        Some(c) if c.state == ContainerState::Created => {
+            c.state = ContainerState::Running;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Mark the container backed by `pid` as `Exited(code)` (called when a container
 /// process exits). No-op if no container tracks that pid.
 pub fn note_exit(pid: ProcessId, code: u64) {
