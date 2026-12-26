@@ -109,6 +109,14 @@ pub enum AuditOp {
     /// not `ApiAccess` with a magic detail — so audit consumers filter it cleanly.
     /// Detail: reserved (0).
     ApiAuthReject,
+
+    /// A task was killed because it raised a CPU fault in userspace (Phase 9.3), rather
+    /// than the node halting. A distinct variant, not `Syscall` or anything else with a
+    /// magic detail, for the reason `ApiAuthReject` is one: consumers filter on the
+    /// operation. It is also what lets a test assert that a fault happened without
+    /// trusting any other channel. `source_pid` is the process the task belonged to.
+    /// Detail: the raw cause, the amd64 vector number or the aarch64 `ESR_EL1.EC`.
+    FaultKill,
 }
 
 impl core::fmt::Display for AuditOp {
@@ -127,6 +135,7 @@ impl core::fmt::Display for AuditOp {
             AuditOp::NetAccess   => write!(f, "net_access"),
             AuditOp::ApiAccess   => write!(f, "api_access"),
             AuditOp::ApiAuthReject => write!(f, "api_auth_reject"),
+            AuditOp::FaultKill => write!(f, "fault_kill"),
         }
     }
 }

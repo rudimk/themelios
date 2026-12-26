@@ -390,6 +390,8 @@ zombie-container bug that predates this phase.
 after its only task is `Dead` fails. Without this, every other criterion in the phase
 passes for a node whose `docker ps` lies.
 
+**Status: implemented (see the 9.3 PR for the mutation table).** Deviations D9–D12 below.
+
 ### 9.4 — The fault-payload pipeline
 
 **Allocated zero words in v1 and comparable in size to 8.5c.** You cannot provoke a
@@ -727,3 +729,24 @@ corrections are: a reader should be able to see which claims survived contact wi
   `[FAIL] test_container_registry: db row not Exited(0) after a real exit`. Both now wait,
   bounded, for the exit itself. Fixed in 9.2 because a flaky gate is worse than none, and
   the fix is a bounded wait rather than a weakened assertion.
+- **D9 (9.3).** The `alloc_id`/`DELIVERY_TABLE` hazard was **live, not latent**, so it was
+  fixed rather than only pinned. The plan called a dead receiver left in an endpoint's
+  queue harmless while ids are never reused. It was not: the next `ipc_send` pops the dead
+  receiver, writes the message into its delivery slot, gets nothing from `wake_task`, and
+  returns `Ok`, so the message is lost and the sender is told it was delivered. Measured:
+  with `ipc::forget_task` disabled, `test_killed_task_leaves_no_ipc_waiter` fails with
+  `the message went to the killed receiver and was lost`. The `alloc_id` comment was still
+  written, because other stored `TaskId`s (futex queues, `clone` records) are unaudited.
+- **D10 (9.3).** The plan named `exit_group` as the normal-exit gap. **Plain `exit` from a
+  process's last thread was a second one**: `thread_exit` recorded nothing at all. It now
+  calls `record_exit` when no live thread remains. **This is untested.** No payload's last
+  thread calls plain `exit`, so disabling the branch leaves the suite at 58/58. Owner: 9.4.
+- **D11 (9.3).** `test_container_registry` called `registry::note_exit` by hand after
+  reading the exit status. **That is why it passed while the zombie-container bug was
+  live.** It now waits for the registry row to reach `Exited` unaided, and reverting
+  `exit_group` to the old half-hook fails it.
+- **D12 (9.3).** The shell's `run` waited on `process::exit_status`, which the fault reaper
+  makes permanently `None` by removing the process slot. It now waits on the registry row,
+  and `arm64-shell-smoke` drives `run`, asserting `exited with code 139`. That command
+  halted the node from Phase 5 until 9.2. (Not mutation-tested: the old waiter would spin
+  through 5,000,000 yields, far past any budget, before failing.)

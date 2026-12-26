@@ -136,6 +136,27 @@ struct Scheduler {
 impl Scheduler {
     /// Allocate a new task ID, either by reusing an empty slot or expanding
     /// the task vector.
+    ///
+    /// # The reuse branch is unreachable, and other code depends on that (Phase 9.3)
+    ///
+    /// The guard below is `i >= next_id.min(tasks.len())`, and `create_task` keeps
+    /// `next_id == tasks.len()`, so no `i < len` ever qualifies: **ids are never reused**.
+    /// The task `Vec` and the IPC `DELIVERY_TABLE` (indexed by `TaskId`) grow by one slot
+    /// per task ever created instead.
+    ///
+    /// That leak is load-bearing. Anything that keeps a `TaskId` beyond its task's life is
+    /// harmless only while the id cannot come back. A stale id handed to `wake_task` finds
+    /// an empty slot and does nothing; the same id after reuse wakes an unrelated live
+    /// task. The worst known case was a task killed while blocked in `ipc_receive`: it
+    /// stayed in the endpoint's receiver queue, and the next send delivered into
+    /// `DELIVERY_TABLE[id]`, which after reuse is an unrelated task's inbox. 9.3 removed
+    /// that case (`kill_task` calls `ipc::forget_task`), but has not audited every place
+    /// a `TaskId` is stored: futex wait queues, `clone`'s clear-child-tid records,
+    /// `REAPER`, and fault records.
+    ///
+    /// **So before making this branch reachable, audit every stored `TaskId`.** Making
+    /// reuse work is a one-line change here and a cross-task message-injection bug wherever
+    /// a stale id survives.
     fn alloc_id(&mut self) -> TaskId {
         // Try to reuse an empty slot from a previously cleaned-up task
         for (i, slot) in self.tasks.iter().enumerate() {
@@ -838,7 +859,7 @@ pub fn kill_task(id: TaskId) -> bool {
         return false;
     }
 
-    if let Some(Some(task)) = sched.tasks.get_mut(id) {
+    let killed = if let Some(Some(task)) = sched.tasks.get_mut(id) {
         if task.state == TaskState::Dead {
             return false;
         }
@@ -848,7 +869,18 @@ pub fn kill_task(id: TaskId) -> bool {
         true
     } else {
         false
+    };
+    drop(guard);
+
+    // A task killed while blocked in IPC is still queued on the endpoint it was blocked
+    // on (Phase 9.3). Left there, it is a dead receiver: `endpoint_has_receiver` reports
+    // `true`, and the next `ipc_send` delivers into the dead task's inbox, where the message
+    // is lost. Done after dropping the scheduler lock, so the IPC registry lock is never
+    // taken under it (IPC takes them in the other order when it wakes a task).
+    if killed {
+        crate::ipc::forget_task(id);
     }
+    killed
 }
 
 /// Mark the **current** task `Dead` from inside an exception handler, and say who it was.
@@ -885,8 +917,7 @@ pub fn kill_current_from_exception() -> (TaskId, ProcessId) {
 ///
 /// `None` means `cleanup_dead_tasks` has freed it, which happens only to `Dead` tasks — so
 /// for a task id that once existed, `None` is "dead and reaped". (Slot reuse would break
-/// that reading; `alloc_id`'s slot-reuse branch is unreachable as written, which Phase 9.3
-/// is to pin with a comment there.)
+/// that reading; `alloc_id`'s slot-reuse branch is unreachable as written — see its docs.)
 pub fn task_state(id: TaskId) -> Option<TaskState> {
     let guard = SCHEDULER.lock();
     let sched = guard.as_ref().expect("Scheduler not initialized");

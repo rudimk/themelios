@@ -154,7 +154,7 @@ When starting or completing a phase, update all three locations (this table, the
 | **6** | Docker-compatible management API | Complete (core; TLS/mTLS, exec/streaming, live docker CLI, networks/images deferred) |
 | **7** | aarch64 port (boot, memory, scheduler, shell) | Complete (ring-0 core; EL0/storage/net/containers deferred) |
 | **8** | aarch64 parity (EL0, storage, net, containers) | **Complete — parity reached** |
-| **9** | Testing and benchmarks | **In progress — 9.1–9.2 done (harness verdict chain; userspace fault kills the task)** |
+| **9** | Testing and benchmarks | **In progress — 9.1–9.3 done (harness verdict chain; userspace fault kills the task; the kill is reported)** |
 | **10** | Kubernetes worker node (full parity) | Not started |
 | **11** | GPU support across clouds | Not started |
 | **12** | Production operations (observability, updates) | Not started |
@@ -172,6 +172,27 @@ _Single source of truth for "where are we / what's next". Update the relevant
 line when finishing a sub-phase. Detailed per-sub-phase checklists live in
 `.sisyphus/plans/` (tracked in git); the git commit history has the full
 narrative per commit._
+
+**Phase 9.3 — the fault-kill is reported outside the kernel: COMPLETE.** A container whose
+`/init` faults now reads as **`exited`, code 139** through `SYS_MGMT` inspect and list, in
+the same test (`test_container_fault_reports_exit`, the plan's acceptance). One hook,
+`process::record_exit`, writes the process table *and* the container registry. The fault
+reaper calls it (139 for a memory fault, 132 for an undefined instruction, via
+`fault::exit_code_for`), and so does `exit_group`. That closes the **zombie-container
+bug**: a container started through the management API used to sit at `running` forever
+after a normal exit. `test_container_registry` had hidden it by calling `note_exit` by hand,
+and now must reach `Exited` unaided. New `AuditOp::FaultKill` (the 14th variant), logged on
+the kill path. **The stale-`TaskId` hazard was live, not latent.** A task killed while
+blocked in `ipc_receive` stayed queued, and the next `ipc_send` delivered into its inbox and
+returned `Ok`, so the message was lost. It was fixed (`ipc::forget_task`, called from
+`kill_task`) rather than only pinned, and `alloc_id` now documents why ids must not be
+reused before every stored `TaskId` is audited. The teardown inventory, with a decision per
+row, is in `fault.rs`'s module docs: user data pages, endpoints, server-side fds and
+sockets are leaked with reasons and owners. The shell's `run` waits on the registry row, so
+`arm64-shell-smoke` now drives `run` and asserts `exited with code 139`. That command halted
+the node from Phase 5 until 9.2. Suite **58**, `EXPECTED_FAULTS_RECOVERED` **3**, ratchet
+58. **One change is untested:** `thread_exit` records the exit when the last thread calls
+plain `exit`, but no payload does that, so disabling it leaves the suite green (owner 9.4).
 
 **Phase 9.2 — a userspace fault kills the task, not the node: COMPLETE.** Both
 architectures now recover from a fault raised by ring 3 / EL0 instead of halting. The
@@ -199,8 +220,7 @@ until reused. So it has its own direct check, `destroy_moves_off_installed_root`
 fails on that mutation. The payloads are two `global_asm!` blobs loaded through
 `spawn_server` as flat binaries, so 9.2 did not need 9.4's payload pipeline. Also fixed: a
 pre-existing race in which `test_container_registry` and `test_container_run` read the exit
-status before `exit_group` had run (plan D8). 9.3 (exit status, registry, audit, teardown
-inventory) is next.
+status before `exit_group` had run (plan D8).
 
 **Phase 9.1 — the harness can see: COMPLETE (xtask only, no kernel change).** Both
 `cmd_test` paths now decide a run in three steps, in order: (1) fail on any entry in
@@ -221,7 +241,7 @@ dispatch table, and every kernel self-test `[tag] … FAIL` literal is covered b
 signature. All mutation-tested; see the 9.1 PR.
 
 **Phase 9 — testing and benchmarks: IN PROGRESS. Plan v2 is written and reviewed;
-9.1 and 9.2 are implemented, 9.3 onward is not.** Plan in `.sisyphus/plans/phase9-testing-benchmarks.md`, nine
+9.1–9.3 are implemented; 9.4 (the fault-payload pipeline) is next.** Plan in `.sisyphus/plans/phase9-testing-benchmarks.md`, nine
 sub-phases, after three adversarial review passes that returned REVISE unanimously and
 falsified **eleven v1 claims** — including both architecture predicates 9.1 was built on,
 the dependency arrow between the first two sub-phases, and the acceptance criterion of the
