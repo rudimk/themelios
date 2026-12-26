@@ -775,4 +775,6 @@ corrections are: a reader should be able to see which claims survived contact wi
 - **D16 (9.4).** Found while reading, not fixed: **`mgmt::start` can resurrect the zombie
   row.** It calls `container::start` and *then* sets the row to `Running`, so an `/init` that
   exits in between has its `Exited` overwritten for good. The shell's `run` sets `Running`
-  first, which is the safe order. Not observed in a run; it is read from the code. Unowned.
+  first, which is the safe order. Not observed in a run; it is read from the code.
+  **Fixed in its own PR after 9.4**: the row is claimed as `Running` before the launch, and
+  `test_start_keeps_an_early_exit` forces the bad interleaving on every run.

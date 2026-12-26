@@ -233,7 +233,26 @@ pub fn create_confined(
 /// Start a container process created by [`create`] (spawns its ring-3 task).
 pub fn start(pid: ProcessId) {
     crate::linux::spawn_loaded("container", pid);
+    #[cfg(feature = "test")]
+    if LET_EXIT_BEFORE_START_RETURNS.load(core::sync::atomic::Ordering::SeqCst) {
+        // Bounded, so a container that never exits fails its test instead of hanging here.
+        for _ in 0..100_000 {
+            if process::exit_status(pid).is_some() {
+                break;
+            }
+            crate::sched::yield_now();
+        }
+    }
 }
+
+/// Test-only: make [`start`] give up the CPU until the new container has exited.
+///
+/// This is what a timer tick landing straight after the spawn does to a container that
+/// exits quickly. The window is far too short to hit on purpose, so the test for it sets
+/// this instead (`test_start_keeps_an_early_exit`).
+#[cfg(feature = "test")]
+pub static LET_EXIT_BEFORE_START_RETURNS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Force-terminate a running container (Phase 5.7): the minimal `SIGKILL`
 /// equivalent. Tears the process down — killing its tasks and freeing its

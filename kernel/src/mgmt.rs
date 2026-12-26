@@ -277,21 +277,24 @@ pub fn create(
 
 /// Start a created container (`docker start`). Rejects with
 /// [`MgmtError::InvalidState`] unless the container is `Created` (starting a
-/// running or exited container is invalid). The registry state is flipped to
-/// `Running` **only after** the ring-3 task is spawned, so a failed spawn never
-/// leaves a phantom "running" row. Returns an empty body (Docker 204).
+/// running or exited container is invalid). Returns an empty body (Docker 204).
+///
+/// **The row becomes `Running` before the task is spawned, never after.** A spawned task
+/// can be scheduled at once, so a container that exits quickly can record its `Exited`
+/// before `container::start` even returns. Writing `Running` after that overwrote it, and
+/// the container was reported as running forever. There is no failed spawn to undo:
+/// `container::start` has no error to return.
 pub fn start(pid: ProcessId, handle: CapHandle, id_or_name: &str) -> Result<Vec<u8>, MgmtError> {
     resolve_management(pid, handle)?;
     audit(pid, OP_START);
     let c = registry::lookup(id_or_name).ok_or(MgmtError::NotFound)?;
     // Only a Created container may be started — guard against double-start and
     // restart-after-exit (neither is supported here).
-    if c.state != ContainerState::Created {
+    // Checked and claimed in one step, so two concurrent starts cannot both pass.
+    if !registry::claim_start(&c.id) {
         return Err(MgmtError::InvalidState);
     }
     container::start(c.pid);
-    // Flip to Running only after the spawn succeeds.
-    registry::set_state(&c.id, ContainerState::Running);
     Ok(Vec::new())
 }
 
