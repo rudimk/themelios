@@ -165,6 +165,8 @@ static TESTS: &[TestCase] = &[
     // Phase 9.4.
     TestCase { name: "test_last_thread_exit_is_recorded", func: test_last_thread_exit_is_recorded },
     TestCase { name: "test_start_keeps_an_early_exit", func: test_start_keeps_an_early_exit },
+    TestCase { name: "test_hostile_memory_calls", func: test_hostile_memory_calls },
+    TestCase { name: "test_memory_exhaustion_is_undone", func: test_memory_exhaustion_is_undone },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -290,7 +292,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 60;
+const SUITE_SIZE: usize = 62;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -6475,4 +6477,105 @@ fn test_start_keeps_an_early_exit() -> Result<(), &'static str> {
         Err(MgmtError::InvalidState) => Ok(()),
         _ => Err("a second start of the same container was not refused"),
     }
+}
+
+/// No `brk`, `mmap` or `writev` a program can make takes the kernel down.
+///
+/// `fault-smoke`'s `memory` mode makes them from ring 3. Three of them used to panic the
+/// kernel: growing the heap again after shrinking it, any length that overflowed when rounded
+/// up to a page, and a `writev` count that overflowed when multiplied. So before the fix this
+/// test did not fail, it ended the run.
+fn test_hostile_memory_calls() -> Result<(), &'static str> {
+    use crate::linux::{self, elf::SliceSource};
+    use crate::process::{self, embedded};
+
+    let pid = linux::exec_elf(
+        "fault-smoke",
+        &SliceSource(embedded::FAULT_SMOKE),
+        &["fault-smoke", "memory"],
+        &[],
+    )
+    .map_err(|_| "exec_elf failed")?;
+    let _ = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || {
+        process::exit_status(pid).is_some() || !process::exists(pid)
+    });
+    let status = process::exit_status(pid);
+    process::destroy_process(pid);
+    match status {
+        Some(42) => Ok(()),
+        None => Err("the payload never exited, or was killed by a fault"),
+        Some(10) => Err("brk could not grow the heap"),
+        Some(11) => Err("brk could not shrink the heap"),
+        Some(12) => Err("brk could not grow the heap again after shrinking it"),
+        Some(13) => Err("memory given up to brk and taken back was not zeroed"),
+        Some(14) => Err("brk accepted an address that overflows"),
+        Some(15) => Err("brk accepted a kernel address, or one past the limit"),
+        Some(16) => Err("mmap did not refuse an impossible length with ENOMEM"),
+        Some(17) => Err("the memory limit does not cover brk and mmap together"),
+        Some(18) => Err("an ordinary mmap failed after the refused ones"),
+        Some(19) => Err("writev did not refuse an impossible count with EINVAL"),
+        Some(_) => Err("fault-smoke ended with an unexpected status (argv[1] lost?)"),
+    }
+}
+
+/// A `brk` or `mmap` that runs out of memory part way leaves nothing behind.
+///
+/// Pages mapped before the failure used to stay mapped while the bookkeeping said they were
+/// not, so the *next* request panicked on an address that was already mapped. Memory is made
+/// to run out by raising the reserve, not by using it up.
+///
+/// Interrupts are masked throughout, so nothing else can move the free-frame count.
+fn test_memory_exhaustion_is_undone() -> Result<(), &'static str> {
+    use crate::linux::syscall::{sys_brk, sys_mmap, TEST_RESERVE_FRAMES};
+    use crate::mm::frame::free_frame_count;
+    use crate::process::{self, LINUX_BRK_BASE};
+    use core::sync::atomic::Ordering;
+
+    const PAGE: u64 = crate::mm::PAGE_SIZE;
+    const ENOMEM: u64 = -12i64 as u64;
+    /// `MAP_PRIVATE | MAP_ANONYMOUS`.
+    const ANON: u64 = 0x22;
+    /// Frames each request may take before memory "runs out": enough for the page tables and
+    /// some of the pages, and fewer than the 64 pages asked for.
+    const BUDGET: usize = 16;
+
+    let (pid, _) = process::create_process("exhaustion", None);
+
+    crate::arch::irq::disable();
+    let result = (|| {
+        // Map one page of each first, so that the page tables exist and the counts below
+        // are of data pages alone.
+        let brk = LINUX_BRK_BASE + PAGE;
+        if sys_brk(pid, brk) != brk || sys_mmap(pid, PAGE, ANON, 0) >= ENOMEM - 100 {
+            return Err("the first one-page requests failed");
+        }
+
+        let before = free_frame_count();
+        TEST_RESERVE_FRAMES.store(before - BUDGET, Ordering::SeqCst);
+        let grown = sys_brk(pid, brk + 64 * PAGE);
+        let mapped = sys_mmap(pid, 64 * PAGE, ANON, 0);
+        TEST_RESERVE_FRAMES.store(0, Ordering::SeqCst);
+
+        if grown != brk {
+            return Err("brk moved the break although memory ran out");
+        }
+        if mapped != ENOMEM {
+            return Err("mmap did not report ENOMEM when memory ran out");
+        }
+        if free_frame_count() != before {
+            return Err("a request that ran out of memory kept the pages it had mapped");
+        }
+        // The same addresses again: this is where a leftover mapping panics.
+        if sys_brk(pid, brk + 64 * PAGE) != brk + 64 * PAGE {
+            return Err("brk failed once memory was available again");
+        }
+        if sys_mmap(pid, 64 * PAGE, ANON, 0) >= ENOMEM - 100 {
+            return Err("mmap failed once memory was available again");
+        }
+        Ok(())
+    })();
+    crate::arch::irq::enable();
+
+    process::destroy_process(pid);
+    result
 }
