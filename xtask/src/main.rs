@@ -298,8 +298,7 @@ fn expected_e_machine(kernel_target: &str) -> u16 {
 /// Flat binaries have no header, which is why this returns an `Option` and why the `.bin`
 /// blobs are protected structurally — by the per-arch staging directory and the hash
 /// manifests — rather than by this check. Only the detached `.elf` smoke binaries can be
-/// verified this way: six of them on x86_64, one (`elf-smoke`) on aarch64, per
-/// `server_elfs`.
+/// verified this way: the same seven on both architectures, per `server_elfs`.
 ///
 /// (`embedded.rs` is still x86-only and names `amd64` in its paths directly. The `#[cfg]`
 /// that selects between two staging directories arrives with **8.5d**, which un-gates
@@ -329,7 +328,7 @@ const SERVER_BINARIES: &[&str] = &[
     "net-server",
 ];
 
-/// The six detached smoke crates, built as real ELFs rather than flat binaries.
+/// The seven detached smoke crates, built as real ELFs rather than flat binaries.
 ///
 /// Kept as a named list so `build_servers` and the hash manifest walk the same set; they
 /// used to be six open-coded calls, which is how a list drifts from the thing that checks
@@ -341,15 +340,16 @@ const SERVER_ELFS_X86: &[&str] = &[
     "threads-smoke",    // 5.3 threads/futex test
     "isolation-smoke",  // 5.7 container-isolation test
     "confine-smoke",    // 6.1b rootfs-confinement test
+    "fault-smoke",      // 9.4 fault provocations, selected by argv[1]
 ];
 
-/// The detached smoke crates that build for **aarch64** — all six, as of Phase 8.9.
+/// The detached smoke crates that build for **aarch64** — all of them, since Phase 8.9.
 ///
 /// `elf-smoke` speaks the native ThemeliOS ABI and got its aarch64 `_start` in 8.5c. The
 /// other five issue **Linux personality** syscalls, and until 8.9 they did so by their
 /// x86_64 Linux numbers against a `mod linux` that was `#[cfg]`'d to x86_64. 8.9 built the
 /// aarch64 number table (`kernel/src/linux/nr/aarch64.rs`) and wrote their aarch64 `_start`
-/// routines against it, so all six build and run here now.
+/// routines against it. 9.4's `fault-smoke` was written for both from the start.
 ///
 /// Their aarch64 blocks take the syscall numbers from that kernel table as `const`
 /// operands rather than spelling them out, which is why this list and the table cannot
@@ -362,6 +362,7 @@ const SERVER_ELFS_ARM64: &[&str] = &[
     "threads-smoke",
     "isolation-smoke",
     "confine-smoke",
+    "fault-smoke",
 ];
 
 /// The detached smoke crates to build for a given kernel target.
@@ -569,8 +570,8 @@ fn build_detached_elf(root: &Path, out_dir: &Path, name: &str, kernel_target: &s
     let crate_dir = root.join("servers").join(name);
     // Static reloc + no-PIE keeps the output ET_EXEC with fixed segment vaddrs.
     //
-    // These six carry no host paths today (they are tiny, with no registry dependencies),
-    // which is why they were the six that *matched* across machines when the seven flat
+    // These carry no host paths today (they are tiny, with no registry dependencies),
+    // which is why they were the ones that *matched* across machines when the seven flat
     // servers did not. They are remapped anyway: the property should hold by construction
     // rather than by their staying small, and `verify_no_host_paths` checks it either way.
     let rustflags = format!("-C relocation-model=static -C link-arg=-no-pie {}", remap_flags());
@@ -1108,12 +1109,13 @@ impl std::fmt::Display for SuiteSerialError {
 }
 
 /// Smallest `SUITE_SIZE` the source may declare: the Phase 8 result (55), plus 9.2's
-/// `test_userspace_fault_kills_task` and 9.3's two teardown tests.
+/// `test_userspace_fault_kills_task`, 9.3's two teardown tests, and 9.4's
+/// `test_last_thread_exit_is_recorded`.
 ///
 /// The kernel's own `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assertion **re-balances**:
 /// lower `SUITE_SIZE` along with `TESTS` and it still holds. Raising this is how a phase
 /// that adds tests locks them in; lowering it needs a reason in the commit that does it.
-const RATCHET_MIN_SUITE_SIZE: usize = 58;
+const RATCHET_MIN_SUITE_SIZE: usize = 59;
 
 /// Most entries either `SKIPPED` list may hold. Zero since 8.10 reached parity.
 ///
@@ -3743,7 +3745,7 @@ fn cmd_arm64_gate(_args: &[String]) {
     // **The servers must be staged first, as of 8.5d.** Until then this comment read "the
     // kernel embeds no userspace servers on aarch64 (they are cfg-gated out), so a direct
     // `cargo build` needs no prior server staging" — true while `mod process` was
-    // x86-gated, and false the moment 8.5d un-gated it. `embedded.rs` now does thirteen
+    // x86-gated, and false the moment 8.5d un-gated it. `embedded.rs` now does fourteen
     // `include_bytes!` against `target/servers/arm64/`, so an unstaged tree fails the
     // build with eight "couldn't read" errors that name the blobs rather than the cause.
     //
@@ -4040,10 +4042,11 @@ mod tests {
     #[test]
     fn staged_set_is_complete() {
         for (target, elfs) in [
-            ("x86_64-unknown-none", 6),
-            // Six on both as of 8.9, which wrote the five Linux-personality crates' aarch64
-            // `_start` routines; it was 1 from 8.5c to 8.8.
-            ("aarch64-unknown-none-softfloat", 6),
+            ("x86_64-unknown-none", 7),
+            // Seven on both since 9.4 added `fault-smoke`. Six on both as of 8.9, which wrote
+            // the five Linux-personality crates' aarch64 `_start` routines; it was 1 from 8.5c
+            // to 8.8.
+            ("aarch64-unknown-none-softfloat", 7),
         ] {
             let staged = super::staged_artifacts(target);
             assert_eq!(
@@ -4150,7 +4153,8 @@ mod tests {
         );
     }
 
-    /// Both architectures stage the same six smoke ELFs, as of Phase 8.9.
+    /// Both architectures stage the same smoke ELFs: six as of Phase 8.9, and
+    /// `fault-smoke` since 9.4.
     ///
     /// This test is the inverse of the one it replaces. Until 8.9 it asserted that the five
     /// Linux-personality crates stayed *off* the aarch64 list, because adding one before
@@ -4173,6 +4177,7 @@ mod tests {
             "threads-smoke",
             "isolation-smoke",
             "confine-smoke",
+            "fault-smoke",
         ] {
             assert!(x86.contains(&name), "{name} missing from SERVER_ELFS_X86");
             assert!(arm.contains(&name), "{name} missing from SERVER_ELFS_ARM64");

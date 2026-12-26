@@ -89,7 +89,7 @@
 //! | Mapped user data pages | **Leaked.** A leaf entry does not say who owns its frame: kernel `SharedRegion` frames, such as the test result pages, are mapped into user spaces beside frames the process owns. Freeing every leaf would free kernel memory. The fix is per-mapping ownership, which 9.5's frame-count invariant needs. Owner: 9.5 |
 //! | CSpace / capabilities | **Released**: dropped with the `Process` |
 //! | Exit status and registry row | **Fixed (9.3)**: `process::record_exit`, from both the reaper and `exit_group` |
-//! | Exit status when the *last thread* calls plain `exit` | **Fixed (9.3), but untested**: `thread_exit` calls `record_exit` when no live thread remains. No payload's last thread exits that way (threads-smoke's children do, while the parent is alive), so disabling the branch leaves the suite green. Owner: 9.4's payload pipeline |
+//! | Exit status when the *last thread* calls plain `exit` | **Fixed (9.3)**, and tested since 9.4: `thread_exit` calls `record_exit` when no live thread remains, and `test_last_thread_exit_is_recorded` runs `fault-smoke exit` through it |
 //! | The kill itself | **Fixed (9.3)**: `AuditOp::FaultKill` |
 //! | A killed task's place in IPC wait queues | **Fixed (9.3)**: `sched::kill_task` calls `ipc::forget_task`, so a dead receiver is never handed a message (see below) |
 //! | Process's task list | **Fixed (9.3)**: `linux::thread::thread_exit` now calls `remove_task_from_process`, its first caller |

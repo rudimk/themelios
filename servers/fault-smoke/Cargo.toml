@@ -1,0 +1,22 @@
+# Fault-provoking smoke-test binary (Phase 9.4).
+#
+# A ring-3 Linux-ABI program whose first argument selects one misbehaviour: a wild
+# store, a read of kernel memory, a privileged instruction, and so on. It is the
+# payload behind the hostile-userspace suite, because a userspace fault cannot be
+# provoked from kernel code. The `exit` mode is the one that does not fault: it ends
+# the process through plain `exit` from its last thread. Built as a real ET_EXEC
+# (detached crate; see servers/elf-smoke).
+[workspace]
+
+[package]
+name = "fault-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "fault-smoke"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"

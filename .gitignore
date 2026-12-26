@@ -16,6 +16,8 @@
 /servers/isolation-smoke/target/
 # Container rootfs-confinement smoke-test binary — detached workspace, own target dir
 /servers/confine-smoke/target/
+# Fault-provoking smoke-test binary — detached workspace, own target dir
+/servers/fault-smoke/target/
 
 # Editor files
 *.swp

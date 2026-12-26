@@ -245,6 +245,20 @@ pub fn list() -> Vec<ContainerMeta> {
 /// it) use these rows. Returns the id for convenience.
 #[cfg(feature = "test")]
 pub fn insert_test_meta(id: &str, name: &str, image: &str, state: ContainerState) -> String {
+    insert_test_meta_for(id, name, image, state, ProcessId::KERNEL)
+}
+
+/// Test-only: [`insert_test_meta`] for a row backed by a **real** process, so that the
+/// process's own exit path has a row to update. For a container built from a bundle that
+/// [`resolve_bundle`] does not know, which [`create_on_mount`] therefore cannot create.
+#[cfg(feature = "test")]
+pub fn insert_test_meta_for(
+    id: &str,
+    name: &str,
+    image: &str,
+    state: ContainerState,
+    pid: ProcessId,
+) -> String {
     CONTAINERS.lock().push(ContainerMeta {
         id: String::from(id),
         name: String::from(name),
@@ -252,7 +266,7 @@ pub fn insert_test_meta(id: &str, name: &str, image: &str, state: ContainerState
         created_ms: now_ms(),
         command: alloc::vec![String::from("/init")],
         state,
-        pid: ProcessId::KERNEL,
+        pid,
         rootfs_mount: 0,
     });
     CONTAINER_LOGS.lock().push((String::from(id), LogRing::new()));

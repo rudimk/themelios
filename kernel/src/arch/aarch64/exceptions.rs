@@ -186,10 +186,12 @@ const EC_UNKNOWN: u64 = 0x00;
 /// it has its own arm. SError (0x2F) is absent because it is asynchronous and arrives at
 /// slot 11, where it cannot be pinned on the interrupted instruction.
 ///
-/// Note the plan's own warning applies here too: **0x18 is the ARM form of "privileged
-/// instruction from ring 3"** — an EL0 `mrs`/`msr` of an EL1 register traps with it, not
-/// with an abort — so a list of abort classes alone would have missed the case the
-/// roadmap names.
+/// Note the plan's own warning applies here too: "privileged instruction from ring 3" is
+/// not an abort on ARM, so a list of abort classes alone would have missed the case the
+/// roadmap names. **It arrives as one of two classes, depending on the instruction**
+/// (measured in 9.4): 0x18 where a control bit traps it, such as `msr daifset` with
+/// `SCTLR_EL1.UMA` clear, and 0x00 where it is simply undefined at EL0, such as
+/// `mrs x9, sctlr_el1`.
 const EL0_RECOVERABLE_ECS: [u64; 10] = [
     EC_UNKNOWN,           // 0x00 — undefined instruction (`udf`)
     0x07,                 // FP/SIMD access trapped (CPACR_EL1.FPEN)

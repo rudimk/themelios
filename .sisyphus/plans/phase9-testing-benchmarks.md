@@ -407,6 +407,8 @@ and the existing divergence unit test extended.
 `both_arches_stage_the_same_smoke_elfs` covers it. Note the 8.9 lesson: "it builds" is
 not "it works" — 9.5 is where each provocation is first proven.
 
+**Status: implemented (see the 9.4 PR for the mutation table).** Deviations D13–D16 below.
+
 ### 9.5 — The hostile-userspace suite (M1)
 
 **Developed one provocation at a time**, each landing only once its class is handled,
@@ -750,3 +752,27 @@ corrections are: a reader should be able to see which claims survived contact wi
   and `arm64-shell-smoke` drives `run`, asserting `exited with code 139`. That command
   halted the node from Phase 5 until 9.2. (Not mutation-tested: the old waiter would spin
   through 5,000,000 yields, far past any budget, before failing.)
+- **D13 (9.4).** D10's branch is tested now. `fault-smoke`'s `exit` mode is a single-threaded
+  plain `exit(42)`, run as a container `/init` by `test_last_thread_exit_is_recorded`, which
+  requires both the registry row and the process table to read 42. Disabling the branch fails
+  it with `the last thread called plain `exit` and the container is still running`.
+  **The other half of that condition is still untested**: recording the exit on *every*
+  thread's `exit`, not only the last one's, leaves the suite at 59/59. Catching it needs a
+  payload whose first thread exits while a sibling lives on. Owner: 9.5, or whoever next
+  touches `thread_exit`.
+- **D14 (9.4).** C2 calls `0x18` "the ARM form of privileged instruction from ring 3". That is
+  half of it. Measured on QEMU's `cortex-a72`: `msr daifset, #2` at EL0 reports `0x18`, and
+  `mrs x9, sctlr_el1` reports `0x00`, the undefined-instruction class. Both were already in
+  `EL0_RECOVERABLE_ECS`, so only the comment was wrong. 9.5 must not expect `0x18` for an
+  arbitrary system register, and `fault-smoke`'s `privileged` mode uses `daifset` for that
+  reason.
+- **D15 (9.4).** Every faulting mode was run once per architecture in a throwaway build, not
+  in the suite, and each raised exactly one fault with the expected class and address. The
+  results are in the PR. They are evidence that the payload works, not regression coverage,
+  which is still 9.5's to add. Two modes one might expect are missing because the
+  architectures disagree about them: aarch64's `udiv` does not trap on zero, and amd64 resumes
+  after `int3` while aarch64 kills on `brk`.
+- **D16 (9.4).** Found while reading, not fixed: **`mgmt::start` can resurrect the zombie
+  row.** It calls `container::start` and *then* sets the row to `Running`, so an `/init` that
+  exits in between has its `Exited` overwritten for good. The shell's `run` sets `Running`
+  first, which is the safe order. Not observed in a run; it is read from the code. Unowned.

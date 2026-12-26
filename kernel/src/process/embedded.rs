@@ -42,7 +42,7 @@
 ///
 /// Two `#[cfg]`'d arms rather than a `const` spliced with `concat!`: `concat!` operates on
 /// literals, so a `const SERVER_ARCH: &str` does not compose with it — `include_bytes!`
-/// reports "expected a literal" at all thirteen call sites. The macro keeps the choice in
+/// reports "expected a literal" at all fourteen call sites. The macro keeps the choice in
 /// one place while handing `concat!` the two literals it needs.
 #[cfg(target_arch = "x86_64")]
 macro_rules! server_blob {
@@ -131,6 +131,13 @@ pub static ISOLATION_SMOKE: &[u8] =
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static CONFINE_SMOKE: &[u8] = server_blob!("confine-smoke.elf");
 
+/// Phase 9.4 fault-provoking smoke-test binary. `argv[1]` selects one misbehaviour (a wild
+/// store, a read of kernel memory, a privileged instruction and so on), or `exit`, which
+/// ends the process through plain `exit` from its last thread. Only `exit` is run by a test
+/// so far (`test_last_thread_exit_is_recorded`); the faulting modes are for 9.5.
+#[cfg_attr(not(feature = "test"), allow(dead_code))]
+pub static FAULT_SMOKE: &[u8] = server_blob!("fault-smoke.elf");
+
 // --- Compile-time architecture check on the embedded ELFs ---
 //
 // `e_machine` lives at offset 18 of the ELF header, little-endian. Asserting it here means
@@ -169,9 +176,9 @@ const fn elf_machine(image: &[u8]) -> u16 {
     (image[18] as u16) | ((image[19] as u16) << 8)
 }
 
-// All six are embedded on both architectures as of 8.9, so all six assertions are live on
-// both. From 8.5c to 8.8 only this first one was live on aarch64, `elf-smoke` being the
-// only ELF an arm64 kernel carried.
+// All of them are embedded on both architectures (six as of 8.9, `fault-smoke` since 9.4),
+// so every assertion is live on both. From 8.5c to 8.8 only this first one was live on
+// aarch64, `elf-smoke` being the only ELF an arm64 kernel carried.
 const _: () = assert!(elf_machine(ELF_SMOKE) == EXPECTED_E_MACHINE);
 
 const _: () = assert!(elf_machine(LINUX_SMOKE) == EXPECTED_E_MACHINE);
@@ -179,3 +186,4 @@ const _: () = assert!(elf_machine(FS_SMOKE) == EXPECTED_E_MACHINE);
 const _: () = assert!(elf_machine(THREADS_SMOKE) == EXPECTED_E_MACHINE);
 const _: () = assert!(elf_machine(ISOLATION_SMOKE) == EXPECTED_E_MACHINE);
 const _: () = assert!(elf_machine(CONFINE_SMOKE) == EXPECTED_E_MACHINE);
+const _: () = assert!(elf_machine(FAULT_SMOKE) == EXPECTED_E_MACHINE);
