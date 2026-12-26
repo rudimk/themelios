@@ -454,6 +454,8 @@ Plus a **frame-count invariant across the class**, which is what catches "a host
 userspace is a memory-exhaustion attack" given that user data pages are leaked today.
 Budgets: `-m 256M` on amd64, `512M` on arm64.
 
+**Status: implemented (see the 9.5 PR for the mutation table).** Deviations D19–D22 below.
+
 ### 9.6 — Measurement: counts and sizes, not rates
 
 **Deliver** `cargo xtask bench --arch {amd64,arm64}` measuring only quantities that are
@@ -758,8 +760,8 @@ corrections are: a reader should be able to see which claims survived contact wi
   it with `the last thread called plain `exit` and the container is still running`.
   **The other half of that condition is still untested**: recording the exit on *every*
   thread's `exit`, not only the last one's, leaves the suite at 59/59. Catching it needs a
-  payload whose first thread exits while a sibling lives on. Owner: 9.5, or whoever next
-  touches `thread_exit`.
+  payload whose first thread exits while a sibling lives on. **Closed in 9.5** by
+  `test_first_thread_exit_is_not_the_process`.
 - **D14 (9.4).** C2 calls `0x18` "the ARM form of privileged instruction from ring 3". That is
   half of it. Measured on QEMU's `cortex-a72`: `msr daifset, #2` at EL0 reports `0x18`, and
   `mrs x9, sctlr_el1` reports `0x00`, the undefined-instruction class. Both were already in
@@ -787,3 +789,21 @@ corrections are: a reader should be able to see which claims survived contact wi
   not check segment addresses. An image whose first `PT_LOAD` sits at `0xffffffff80000000`
   panics the kernel in `map_page`. One whose address is unmapped would presumably get user
   pages inside the kernel half, which is worse; that part is read from the code, not tried.
+  A `p_memsz` of `u64::MAX` panics too, at `elf.rs:255`, with `attempt to add with overflow`.
+- **D19 (9.5).** Found while reading, not fixed: `fs::vfs_open` gives every descriptor it mints
+  `READ | WRITE`, whatever the `Filesystem` capability it came from allows. So a process that
+  was granted a mount read-only can open a file and write to it. Read from the code, not tried.
+- **D20 (9.5).** **`Endpoint` capabilities are not enforced**, which was known and is now recorded
+  by the suite: `calls_accepting` in `test_runner.rs` lists none for them. The native IPC calls
+  take a raw endpoint id, so any native process can send to, or receive from, any endpoint.
+  Closing it changes the IPC ABI and every server, so it gets its own sub-phase.
+- **D21 (9.5).** **`destroy_process` could run a task in another process's address space.** It
+  removed the process from the table before killing its tasks. A timer tick in between
+  scheduled the task, x86_64's `schedule()` found no page tables for it, and left the previous
+  ones loaded. The suite found it as one fault too many (12 for 11) in a single run. Fixed by
+  killing first, with `test_doomed_task_never_runs`; `schedule()` also loads the kernel's
+  tables now when a task's process is missing.
+- **D22 (9.5).** Naming and counting differ from the text above. The capability tests are one
+  table-driven test, `test_cap_violations` (340 refusals), rather than one `cap_violation_*` per
+  type. `test_dead_processes_leave_no_frames` also provokes faults, one per round, so 5 of the
+  14 in `EXPECTED_FAULTS_RECOVERED` are not from a `test_fault_*`.
