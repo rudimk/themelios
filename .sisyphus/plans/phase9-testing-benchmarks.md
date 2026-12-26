@@ -778,3 +778,12 @@ corrections are: a reader should be able to see which claims survived contact wi
   first, which is the safe order. Not observed in a run; it is read from the code.
   **Fixed in its own PR after 9.4**: the row is claimed as `Running` before the launch, and
   `test_start_keeps_an_early_exit` forces the bad interleaving on every run.
+- **D17 (before 9.5).** M1 says the node survives userspace, and a container could end it
+  without raising a single hardware fault. Growing `brk` again after shrinking it, a `brk` or
+  `mmap` length that overflowed when rounded up, and a `writev` count that overflowed each
+  panicked the kernel from an ordinary syscall. Fixed in their own PR before 9.5, with a 64 MiB
+  limit per process and 4 MiB of frames held back for the kernel.
+- **D18 (before 9.5).** Found by the same reading and **not fixed**: `linux::elf::load_into` does
+  not check segment addresses. An image whose first `PT_LOAD` sits at `0xffffffff80000000`
+  panics the kernel in `map_page`. One whose address is unmapped would presumably get user
+  pages inside the kernel half, which is worse; that part is read from the code, not tried.
