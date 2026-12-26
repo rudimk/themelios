@@ -157,6 +157,8 @@ const DESC_NG: u64 = 1 << 11;
 const DESC_PXN: u64 = 1 << 53;
 /// Bit 54: Unprivileged eXecute Never (EL0).
 const DESC_UXN: u64 = 1 << 54;
+/// Bit 55, one of the four (58:55) reserved for software: [`PageFlags::OWNED`].
+const DESC_SW_OWNED: u64 = 1 << 55;
 
 // --- PageFlags ---
 
@@ -211,6 +213,13 @@ impl PageFlags {
     /// user pages are non-global, everything else is global.
     pub const GLOBAL: Self = Self(1 << 8);
 
+    /// The frame belongs to the address space it is mapped in, which frees it when it is
+    /// destroyed (Phase 9.5). **Set it only for a frame mapped nowhere else.** Shared frames,
+    /// such as a `SharedRegion`'s, must not carry it.
+    ///
+    /// Encoded as [`DESC_SW_OWNED`], a descriptor bit the hardware ignores.
+    pub const OWNED: Self = Self(1 << 9);
+
     /// Execution from this mapping faults. Encoded as `PXN | UXN`.
     pub const NO_EXECUTE: Self = Self(1 << 63);
 
@@ -264,6 +273,7 @@ impl core::fmt::Debug for PageFlags {
         flag("DIRTY", Self::DIRTY)?;
         flag("HUGE_PAGE", Self::HUGE_PAGE)?;
         flag("GLOBAL", Self::GLOBAL)?;
+        flag("OWNED", Self::OWNED)?;
         flag("NO_EXECUTE", Self::NO_EXECUTE)?;
         if first {
             write!(f, "(none)")?;
@@ -560,6 +570,9 @@ pub fn encode_leaf(phys: u64, flags: PageFlags) -> u64 {
     if flags.contains(PageFlags::NO_EXECUTE) {
         desc |= DESC_PXN | DESC_UXN;
     }
+    if flags.contains(PageFlags::OWNED) {
+        desc |= DESC_SW_OWNED;
+    }
 
     desc
 }
@@ -630,6 +643,9 @@ pub fn flags_of(raw: u64) -> PageFlags {
     }
     if raw & (DESC_PXN | DESC_UXN) != 0 {
         flags = flags | PageFlags::NO_EXECUTE;
+    }
+    if raw & DESC_SW_OWNED != 0 {
+        flags = flags | PageFlags::OWNED;
     }
     // A valid descriptor with bit 1 clear is a block — only at L0-L2, but callers of
     // this function are debug paths that already know the level.

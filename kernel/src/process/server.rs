@@ -188,7 +188,7 @@ pub fn spawn_server(config: ServerConfig) -> ProcessId {
         }
         let virt = VirtAddr::new(SERVER_CODE_VIRT + (i as u64) * mm::PAGE_SIZE);
         process::with_address_space(pid, |a| {
-            a.map_page(virt, phys, PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE);
+            a.map_page(virt, phys, PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE);
         })
         .expect("spawn_server: no address space");
 
@@ -215,7 +215,7 @@ pub fn spawn_server(config: ServerConfig) -> ProcessId {
             a.map_page(
                 virt,
                 phys,
-                PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
+                PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
             );
         })
         .expect("spawn_server: no address space");
@@ -230,7 +230,7 @@ pub fn spawn_server(config: ServerConfig) -> ProcessId {
             a.map_page(
                 virt,
                 phys,
-                PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
+                PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
             );
         })
         .expect("spawn_server: no address space");
@@ -328,7 +328,7 @@ pub fn spawn_server(config: ServerConfig) -> ProcessId {
         a.map_page(
             VirtAddr::new(SERVER_BOOTINFO_VIRT),
             bootinfo_phys,
-            PageFlags::PRESENT | PageFlags::USER | PageFlags::NO_EXECUTE,
+            PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER | PageFlags::NO_EXECUTE,
         );
     })
     .expect("spawn_server: no address space");

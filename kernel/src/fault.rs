@@ -86,7 +86,7 @@
 //! |---|---|
 //! | Kernel stack | **Released**, deferred: `cleanup_dead_tasks` frees it once another task is current |
 //! | Page-table frames | **Released** by `AddressSpace::destroy`, which since 9.2 first moves the CPU off an installed root |
-//! | Mapped user data pages | **Leaked.** A leaf entry does not say who owns its frame: kernel `SharedRegion` frames, such as the test result pages, are mapped into user spaces beside frames the process owns. Freeing every leaf would free kernel memory. The fix is per-mapping ownership, which 9.5's frame-count invariant needs. Owner: 9.5 |
+//! | Mapped user data pages | **Fixed (9.5)**: `AddressSpace::destroy` frees every page mapped `PageFlags::OWNED`. Pages without that mark, such as `SharedRegion` frames, belong to someone else and stay |
 //! | CSpace / capabilities | **Released**: dropped with the `Process` |
 //! | Exit status and registry row | **Fixed (9.3)**: `process::record_exit`, from both the reaper and `exit_group` |
 //! | Exit status when the *last thread* calls plain `exit` | **Fixed (9.3)**, and tested since 9.4: `thread_exit` calls `record_exit` when no live thread remains, and `test_last_thread_exit_is_recorded` runs `fault-smoke exit` through it |

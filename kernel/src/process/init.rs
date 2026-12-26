@@ -105,7 +105,7 @@ pub fn start() {
         addr_space.map_page(
             VirtAddr::new(INIT_CODE_VIRT),
             code_phys,
-            PageFlags::PRESENT | PageFlags::USER,
+            PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER,
         );
     }).expect("init: process has no address space");
 
@@ -118,7 +118,7 @@ pub fn start() {
             addr_space.map_page(
                 stack_virt,
                 stack_phys,
-                PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE,
+                PageFlags::OWNED | PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::USER | PageFlags::NO_EXECUTE,
             );
         }).expect("init: process has no address space");
     }
