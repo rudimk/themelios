@@ -535,6 +535,16 @@ pub fn schedule() {
                     // `process_pml4`; the kernel half is shared across all address
                     // spaces, so the currently-executing code stays mapped.
                     unsafe { crate::arch::x86_64::cpu::write_cr3(pml4_phys); }
+                } else if next_pid != ProcessId::KERNEL {
+                    // A userspace task whose process is gone. `destroy_process` kills the
+                    // tasks first, so this should not happen (Phase 9.5). If it does, the
+                    // task must not go on in whichever address space was loaded last, which
+                    // may be another process's. With only the kernel mapped, it faults on
+                    // its first instruction in ring 3 and is killed.
+                    // SAFETY: the kernel's own root, which maps everything the kernel uses.
+                    unsafe {
+                        crate::arch::x86_64::cpu::write_cr3(crate::mm::page_table::kernel_root_phys());
+                    }
                 }
             }
         }

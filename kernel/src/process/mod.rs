@@ -571,6 +571,12 @@ pub fn linux_fd_close(pid: ProcessId, fd: i32) -> Option<LinuxFd> {
     None
 }
 
+/// Test-only: make [`destroy_process`] give up the CPU between its first two steps, where a
+/// timer tick can land (`test_doomed_task_never_runs`).
+#[cfg(feature = "test")]
+pub static YIELD_WHILE_DESTROYING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Destroy a process by PID.
 ///
 /// Kills all tasks belonging to the process, destroys its address space
@@ -584,37 +590,39 @@ pub fn destroy_process(pid: ProcessId) -> bool {
         return false;
     }
 
-    let mut table = PROCESS_TABLE.lock();
-    let slot = match table.processes.get_mut(pid.as_usize()) {
-        Some(slot) => slot,
-        None => return false,
-    };
+    // **The order here is what keeps one process out of another's memory.** Every task is
+    // killed while the process is still in the table, then the process leaves the table, and
+    // only then is its memory freed.
+    //
+    // Freeing first (as this did before Phase 5.7) lets a timer tick switch to a task whose
+    // page tables are gone. Leaving the table first (as this did until 9.5) is worse than it
+    // looks. On x86_64 `schedule()` finds a task's page tables through this table, and when
+    // it found none it left CR3 alone. So a tick in that window ran the doomed task, in ring
+    // 3, in whichever address space happened to be loaded, another container's included.
+    // (`schedule()` now loads the kernel's instead, as a second line of defence.)
+    //
+    // It repeats because a thread can `clone` another while this loop is running. The caller's
+    // own task, which `kill_task` refuses, is not counted as killed, so this always ends.
+    while task_ids(pid).into_iter().filter(|task| crate::sched::kill_task(*task)).count() > 0 {}
 
-    let process = match slot.take() {
-        Some(p) => p,
-        None => return false,
-    };
-
-    // We've already taken the process out of the table, so we can drop the table
-    // lock before calling kill_task (which acquires the scheduler lock).
-    let task_ids = process.tasks.clone();
-    drop(table);
-
-    // ORDER IS SECURITY-CRITICAL (Phase 5.7): mark every task Dead *before* freeing
-    // the address space. `kill_task` removes each task from the run queue, so once
-    // this loop finishes no task can be scheduled with a CR3 pointing into the page
-    // tables we're about to free. The previous order (free address space, then kill
-    // tasks — with the lock dropped and interrupts re-enabled in between) left a
-    // window in which a timer tick could context-switch INTO a still-`Runnable`
-    // task whose saved CR3 referenced a just-freed (and possibly recycled) PML4
-    // frame: a use-after-free / triple fault. Exit-path callers pass already-Dead
-    // tasks, so this is a no-op for them; `container::terminate` on a *live*
-    // container is the first caller that depends on the reorder.
-    for task_id in &task_ids {
-        crate::sched::kill_task(*task_id);
+    #[cfg(feature = "test")]
+    if YIELD_WHILE_DESTROYING.load(core::sync::atomic::Ordering::SeqCst) {
+        // More than once: a task that has never run is preempted as soon as it unmasks
+        // interrupts, if a tick is pending by then, and that is before it reaches ring 3.
+        for _ in 0..4 {
+            crate::sched::yield_now();
+        }
     }
 
-    // Now that no task can run in this address space, free its page-table frames.
+    let process = match PROCESS_TABLE.lock().processes.get_mut(pid.as_usize()) {
+        Some(slot) => slot.take(),
+        None => None,
+    };
+    let Some(process) = process else {
+        return false;
+    };
+
+    // Now that no task can run in this address space, free its pages and page tables.
     if let Some(address_space) = process.address_space {
         address_space.destroy();
     }

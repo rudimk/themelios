@@ -178,6 +178,7 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_cap_violations", func: test_cap_violations },
     TestCase { name: "test_terminate_kills_a_running_container", func: test_terminate_kills_a_running_container },
     TestCase { name: "test_first_thread_exit_is_not_the_process", func: test_first_thread_exit_is_not_the_process },
+    TestCase { name: "test_doomed_task_never_runs", func: test_doomed_task_never_runs },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -303,7 +304,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 72;
+const SUITE_SIZE: usize = 73;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -7205,6 +7206,65 @@ fn test_first_thread_exit_is_not_the_process() -> Result<(), &'static str> {
     }
     if status.is_some() || row != Some(ContainerState::Running) {
         return Err("the process was reported as exited while a thread was still running");
+    }
+    Ok(())
+}
+
+/// A task does not run again once its process has started to be destroyed.
+///
+/// `destroy_process` used to remove the process from the table before killing its tasks. A
+/// timer tick in between ran the task without its own page tables: on x86_64 it carried on in
+/// whichever address space was loaded, which could be another container's.
+/// `YIELD_WHILE_DESTROYING` stands in for the tick.
+///
+/// With the old order this test fails on x86_64 only: `schedule()` gives the task the
+/// kernel's page tables, so it faults. An aarch64 task keeps a reference to its own page
+/// tables, which are still intact at that point, so there it was harmless.
+///
+/// The process is a native server because those start at a fixed address. An ELF program's
+/// entry point is looked up in the process table, so without a process it never reaches ring 3.
+fn test_doomed_task_never_runs() -> Result<(), &'static str> {
+    use crate::fault::faults_recovered;
+    use crate::process::{self, embedded, server::{spawn_server, ServerConfig}, YIELD_WHILE_DESTROYING};
+    use crate::sched::{self, task::TaskState};
+    use core::sync::atomic::Ordering;
+
+    let before = faults_recovered();
+    let endpoint = crate::ipc::create_endpoint("doomed");
+
+    // Masked until the hook gives up the CPU, so that the task has not run before then.
+    crate::arch::irq::disable();
+    let pid = spawn_server(ServerConfig {
+        name: "doomed",
+        binary: embedded::ECHO_SERVER,
+        fs_endpoint: endpoint,
+        block_endpoint: 0,
+        shared: None,
+        client_shared: None,
+        heap_bytes: 64 * 1024,
+        arg0: 0,
+        arg1: 0,
+        filesystem_mount: None,
+        grant_management: false,
+    });
+    let tasks = process::task_ids(pid);
+    YIELD_WHILE_DESTROYING.store(true, Ordering::SeqCst);
+    let destroyed = process::destroy_process(pid);
+    YIELD_WHILE_DESTROYING.store(false, Ordering::SeqCst);
+    crate::arch::irq::enable();
+
+    let _ = wait_ticks(5, || false);
+    if tasks.len() != 1 || !destroyed {
+        return Err("the process was not there to destroy (test is vacuous)");
+    }
+    if faults_recovered() != before {
+        return Err("a task ran after its process had been removed, and faulted");
+    }
+    if process::exists(pid)
+        || !matches!(sched::task_state(tasks[0]), None | Some(TaskState::Dead))
+        || sched::is_queued(tasks[0])
+    {
+        return Err("the process or its task outlived destroy_process");
     }
     Ok(())
 }

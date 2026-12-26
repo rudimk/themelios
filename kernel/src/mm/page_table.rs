@@ -153,6 +153,12 @@ pub fn kernel_address_space() -> AddressSpace {
     }
 }
 
+/// Physical address of the kernel's own root table.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // the x86_64 scheduler's fallback
+pub fn kernel_root_phys() -> u64 {
+    KERNEL_ROOT_PHYS.load(Ordering::Relaxed)
+}
+
 // --- PageTableEntry ---
 
 /// A single descriptor in any level of the hierarchy.
