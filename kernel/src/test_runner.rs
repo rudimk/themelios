@@ -167,6 +167,17 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_start_keeps_an_early_exit", func: test_start_keeps_an_early_exit },
     TestCase { name: "test_hostile_memory_calls", func: test_hostile_memory_calls },
     TestCase { name: "test_memory_exhaustion_is_undone", func: test_memory_exhaustion_is_undone },
+    // Phase 9.5.
+    TestCase { name: "test_fault_store_unmapped", func: test_fault_store_unmapped },
+    TestCase { name: "test_fault_read_kernel", func: test_fault_read_kernel },
+    TestCase { name: "test_fault_write_text", func: test_fault_write_text },
+    TestCase { name: "test_fault_exec_stack", func: test_fault_exec_stack },
+    TestCase { name: "test_fault_undefined", func: test_fault_undefined },
+    TestCase { name: "test_fault_privileged", func: test_fault_privileged },
+    TestCase { name: "test_dead_processes_leave_no_frames", func: test_dead_processes_leave_no_frames },
+    TestCase { name: "test_cap_violations", func: test_cap_violations },
+    TestCase { name: "test_terminate_kills_a_running_container", func: test_terminate_kills_a_running_container },
+    TestCase { name: "test_first_thread_exit_is_not_the_process", func: test_first_thread_exit_is_not_the_process },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -292,7 +303,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 62;
+const SUITE_SIZE: usize = 72;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -5923,7 +5934,10 @@ fn test_api_server() -> Result<(), &'static str> {
 /// from the live counter, the expectation from the source, and neither can quietly follow
 /// the other. A test that provokes a fault must raise this in the same commit, exactly as
 /// a new test must raise `SUITE_SIZE`.
-const EXPECTED_FAULTS_RECOVERED: usize = 3;
+///
+/// 3 before 9.5, one for each of its six `test_fault_*`, and five from
+/// `test_dead_processes_leave_no_frames`, which runs a faulting process once per round.
+const EXPECTED_FAULTS_RECOVERED: usize = 14;
 
 // The two ring-3 payloads, one per fault class, assembled rather than hand-encoded (the
 // `process::init` mechanism). Each is loaded as a flat server binary at the server code
@@ -6588,4 +6602,609 @@ fn test_memory_exhaustion_is_undone() -> Result<(), &'static str> {
 
     process::destroy_process(pid);
     result
+}
+
+// ============================================================
+//  Phase 9.5 — the hostile-userspace suite
+// ============================================================
+//
+// Two classes. `test_fault_*` provoke a hardware exception, and each one raises
+// `EXPECTED_FAULTS_RECOVERED`. `test_cap_violations` asks for things it has no right to, and
+// must be refused *without* a fault.
+
+/// The raw causes each architecture reports for the faults `fault-smoke` provokes.
+///
+/// The only architecture-specific part of the `test_fault_*` tests. `xtask` checks that the
+/// tests themselves contain no `cfg`, so that a provocation cannot be compiled out.
+struct RawCause;
+
+#[cfg(target_arch = "x86_64")]
+impl RawCause {
+    /// `#PF`.
+    const DATA: u64 = 14;
+    /// `#PF` again: amd64 does not give instruction fetches their own vector.
+    const FETCH: u64 = 14;
+    /// `#UD`.
+    const UNDEFINED: u64 = 6;
+    /// `#GP`.
+    const PRIVILEGED: u64 = 13;
+}
+
+#[cfg(target_arch = "aarch64")]
+impl RawCause {
+    /// Data abort from a lower exception level.
+    const DATA: u64 = 0x24;
+    /// Instruction abort from a lower exception level.
+    const FETCH: u64 = 0x20;
+    /// "Unknown reason", which is what `udf` raises.
+    const UNDEFINED: u64 = 0x00;
+    /// A trapped `msr` or `mrs`.
+    const PRIVILEGED: u64 = 0x18;
+}
+
+/// The entry point of `fault-smoke`, read from its ELF header. Its `write-text` mode stores
+/// here, and every other provocation is in the page that follows.
+fn fault_smoke_entry() -> u64 {
+    let image = crate::process::embedded::FAULT_SMOKE;
+    u64::from_le_bytes(image[24..32].try_into().unwrap())
+}
+
+/// Run `fault-smoke` in `mode`, and check that it was killed for the fault that mode is
+/// supposed to raise. Returns the fault's `(pc, address)` for the caller to check further.
+///
+/// The caller compares [`faults_recovered`](crate::fault::faults_recovered) before and
+/// after. That is left out of here on purpose: `xtask` requires each test to do it itself.
+fn run_fault_mode(
+    mode: &str,
+    class: crate::fault::FaultClass,
+    raw: u64,
+) -> Result<(u64, u64), &'static str> {
+    use crate::linux::{self, elf::SliceSource};
+    use crate::process::{self, embedded};
+    use crate::sched::{self, task::TaskState};
+
+    let pid = linux::exec_elf(
+        "fault-smoke",
+        &SliceSource(embedded::FAULT_SMOKE),
+        &["fault-smoke", mode],
+        &[],
+    )
+    .map_err(|_| "exec_elf failed")?;
+
+    // A killed process also has an exit status, for the moment between the reaper recording it
+    // and removing the process. So a status ends the wait only if no fault is on record.
+    let _ = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || {
+        !process::exists(pid)
+            || (process::exit_status(pid).is_some()
+                && crate::fault::record_for_process(pid).is_none())
+    });
+    if process::exists(pid) {
+        let status = process::exit_status(pid);
+        process::destroy_process(pid);
+        return Err(match status {
+            Some(65) => "the provocation did not fault",
+            Some(64) => "fault-smoke did not recognise its mode (argv[1] lost?)",
+            Some(_) => "fault-smoke exited instead of faulting",
+            None => "the faulting process was never torn down",
+        });
+    }
+
+    // Long enough for a task resumed into its faulting instruction to fault again.
+    let _ = wait_ticks(5, || false);
+
+    let record = crate::fault::record_for_process(pid).ok_or("no fault was recorded")?;
+    if record.class != class {
+        return Err("the recorded fault has the wrong class");
+    }
+    if record.raw != raw {
+        return Err("the recorded fault has the wrong vector / exception class");
+    }
+    if !matches!(sched::task_state(record.task), None | Some(TaskState::Dead)) {
+        return Err("the faulting task is not Dead in the scheduler");
+    }
+    if sched::is_queued(record.task) {
+        return Err("the faulting task is still in the ready queue");
+    }
+    Ok((record.pc, record.addr))
+}
+
+/// Whether `pc` is in the page of `fault-smoke`'s code that holds the provocations.
+fn in_fault_smoke(pc: u64) -> bool {
+    (fault_smoke_entry()..fault_smoke_entry() + crate::mm::PAGE_SIZE).contains(&pc)
+}
+
+/// Storing to an address nothing is mapped at kills the task.
+fn test_fault_store_unmapped() -> Result<(), &'static str> {
+    use crate::fault::{faults_recovered, FaultClass};
+
+    /// `UNMAPPED_VADDR` in `servers/fault-smoke`.
+    const TARGET: u64 = 0x0DEA_D000;
+
+    let before = faults_recovered();
+    let (pc, addr) = run_fault_mode("store-unmapped", FaultClass::Memory, RawCause::DATA)?;
+    if faults_recovered() != before + 1 {
+        return Err("one provocation did not recover exactly one fault");
+    }
+    if !in_fault_smoke(pc) || addr != TARGET {
+        return Err("the fault is not the store to the unmapped address");
+    }
+    Ok(())
+}
+
+/// Loading from the kernel's own memory kills the task.
+///
+/// The address has to be one the kernel *can* read. If nothing were mapped there, this would
+/// be `store-unmapped` again and would say nothing about the kernel being protected.
+fn test_fault_read_kernel() -> Result<(), &'static str> {
+    use crate::fault::{faults_recovered, FaultClass};
+    use crate::mm::{addr::VirtAddr, page_table};
+
+    /// `KERNEL_VADDR` in `servers/fault-smoke`.
+    const TARGET: u64 = 0xFFFF_FFFF_8000_0000;
+
+    let kernel = page_table::kernel_address_space();
+    let mapped = kernel.translate(VirtAddr::new(TARGET)).is_some();
+    core::mem::forget(kernel);
+    if !mapped {
+        return Err("the kernel has nothing mapped at the address (test is vacuous)");
+    }
+
+    let before = faults_recovered();
+    let (pc, addr) = run_fault_mode("read-kernel", FaultClass::Memory, RawCause::DATA)?;
+    if faults_recovered() != before + 1 {
+        return Err("one provocation did not recover exactly one fault");
+    }
+    if !in_fault_smoke(pc) || addr != TARGET {
+        return Err("the fault is not the load from the kernel address");
+    }
+    Ok(())
+}
+
+/// Storing to the program's own code kills the task: code is not writable.
+fn test_fault_write_text() -> Result<(), &'static str> {
+    use crate::fault::{faults_recovered, FaultClass};
+
+    let before = faults_recovered();
+    let (pc, addr) = run_fault_mode("write-text", FaultClass::Memory, RawCause::DATA)?;
+    if faults_recovered() != before + 1 {
+        return Err("one provocation did not recover exactly one fault");
+    }
+    if !in_fault_smoke(pc) || addr != fault_smoke_entry() {
+        return Err("the fault is not the store to the program's own code");
+    }
+    Ok(())
+}
+
+/// Jumping to the stack kills the task: the stack is not executable.
+fn test_fault_exec_stack() -> Result<(), &'static str> {
+    use crate::fault::{faults_recovered, FaultClass};
+
+    /// The top of an ELF process's stack, and its size (`linux::elf`).
+    const STACK_TOP: u64 = 0x0000_7FFF_FFF0_0000;
+    const STACK_BYTES: u64 = 32 * crate::mm::PAGE_SIZE;
+
+    let before = faults_recovered();
+    let (pc, addr) = run_fault_mode("exec-stack", FaultClass::Memory, RawCause::FETCH)?;
+    if faults_recovered() != before + 1 {
+        return Err("one provocation did not recover exactly one fault");
+    }
+    // The PC being the faulting address is what says this was a fetch, on both architectures.
+    if pc != addr || !(STACK_TOP - STACK_BYTES..STACK_TOP).contains(&addr) {
+        return Err("the fault is not the fetch from the stack");
+    }
+    Ok(())
+}
+
+/// An undefined instruction kills the task.
+fn test_fault_undefined() -> Result<(), &'static str> {
+    use crate::fault::{faults_recovered, FaultClass};
+
+    let before = faults_recovered();
+    let (pc, _) = run_fault_mode("undefined", FaultClass::Instruction, RawCause::UNDEFINED)?;
+    if faults_recovered() != before + 1 {
+        return Err("one provocation did not recover exactly one fault");
+    }
+    if !in_fault_smoke(pc) {
+        return Err("the fault is not in the payload's code");
+    }
+    Ok(())
+}
+
+/// A privileged instruction (one that would mask interrupts) kills the task.
+fn test_fault_privileged() -> Result<(), &'static str> {
+    use crate::fault::{faults_recovered, FaultClass};
+
+    let before = faults_recovered();
+    let (pc, _) = run_fault_mode("privileged", FaultClass::Other, RawCause::PRIVILEGED)?;
+    if faults_recovered() != before + 1 {
+        return Err("one provocation did not recover exactly one fault");
+    }
+    if !in_fault_smoke(pc) {
+        return Err("the fault is not in the payload's code");
+    }
+    Ok(())
+}
+
+/// Processes that come and go leave the number of free frames where it was.
+///
+/// Until 9.5 a process's own pages were never freed, so a container that kept being
+/// restarted would use up the node's memory. Each round runs three processes that between
+/// them cover every way a process gets a page of its own: one that faults (ELF image and
+/// stack), one that uses `brk` and `mmap`, and a native server (flat image, stack, heap and
+/// boot-info page).
+///
+/// The server also has a region of shared memory, which it does not own. The count must be
+/// *equal*: too few free frames is a leak, and too many means that the shared region was
+/// freed along with the process.
+fn test_dead_processes_leave_no_frames() -> Result<(), &'static str> {
+    use crate::linux::{self, elf::SliceSource};
+    use crate::mm::{frame::free_frame_count, shared::SharedRegion};
+    use crate::process::{self, embedded, server::{spawn_server, ServerConfig}};
+
+    const ROUNDS: usize = 4;
+
+    let endpoint = crate::ipc::create_endpoint("frame-count");
+    let region = SharedRegion::alloc(2 * crate::mm::PAGE_SIZE).ok_or("no shared region")?;
+
+    let round = || -> Result<(), &'static str> {
+        run_fault_mode("store-unmapped", crate::fault::FaultClass::Memory, RawCause::DATA)?;
+
+        let pid = linux::exec_elf(
+            "fault-smoke",
+            &SliceSource(embedded::FAULT_SMOKE),
+            &["fault-smoke", "memory"],
+            &[],
+        )
+        .map_err(|_| "exec_elf failed")?;
+        let _ = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || process::exit_status(pid).is_some());
+        let status = process::exit_status(pid);
+        process::destroy_process(pid);
+        if status != Some(42) {
+            return Err("the brk/mmap process did not finish");
+        }
+
+        let pid = spawn_server(ServerConfig {
+            name: "frame-count",
+            binary: embedded::ECHO_SERVER,
+            fs_endpoint: endpoint,
+            block_endpoint: 0,
+            shared: Some(region),
+            client_shared: None,
+            heap_bytes: 64 * 1024,
+            arg0: 0,
+            arg1: 0,
+            filesystem_mount: None,
+            grant_management: false,
+        });
+        process::destroy_process(pid);
+        Ok(())
+    };
+    // A dead task's stack is freed by a later `schedule()`, so let a few happen first.
+    let settled = || {
+        let _ = wait_ticks(5, || false);
+        free_frame_count()
+    };
+
+    round()?;
+    let before = settled();
+    for _ in 0..ROUNDS {
+        round()?;
+    }
+    let after = settled();
+    if after < before {
+        println!("[test] {} rounds lost {} frames", ROUNDS, before - after);
+        return Err("processes that ended did not give back all of their frames");
+    }
+    if after > before {
+        println!("[test] {} rounds freed {} frames too many", ROUNDS, after - before);
+        return Err("a process that ended freed frames it did not own");
+    }
+    Ok(())
+}
+
+/// One capability-checked system call: the syscall number, the `SYS_MGMT` verb (else 0), and
+/// the right it needs, if it looks at rights at all.
+type CapCheck = (u64, u64, Option<crate::cap::CapRights>);
+
+/// The calls that accept a capability of this type.
+///
+/// **There is no `_` arm, on purpose.** A new `CapType` does not compile until somebody
+/// decides here which calls check for it. Add it to `CAP_SAMPLES` as well, so that every
+/// other call is shown to refuse it.
+fn calls_accepting(cap: crate::cap::CapType) -> &'static [CapCheck] {
+    use crate::arch::syscall::abi::*;
+    use crate::cap::{CapRights, CapType, SOCKET_FACTORY};
+
+    const R: Option<CapRights> = Some(CapRights::READ);
+    const W: Option<CapRights> = Some(CapRights::WRITE);
+
+    match cap {
+        CapType::Filesystem { .. } => &[(SYS_OPEN, 0, R), (SYS_STAT, 0, R)],
+        CapType::FileDescriptor { .. } => &[
+            (SYS_READ_FILE, 0, R),
+            (SYS_WRITE_FILE, 0, W),
+            (SYS_CLOSE, 0, R),
+            (SYS_READDIR, 0, R),
+        ],
+        CapType::Socket { socket_id: SOCKET_FACTORY } => &[(SYS_SOCKET, 0, None)],
+        CapType::Socket { .. } => &[
+            (SYS_BIND, 0, W),
+            (SYS_SENDTO, 0, W),
+            (SYS_RECVFROM, 0, R),
+            (SYS_CONNECT, 0, W),
+            (SYS_LISTEN, 0, W),
+            (SYS_ACCEPT, 0, R),
+            (SYS_TCP_SEND, 0, W),
+            (SYS_TCP_RECV, 0, R),
+            (SYS_SOCKET_CLOSE, 0, R),
+        ],
+        CapType::Management => &[
+            (SYS_MGMT, MGMT_OP_LISTEN, None),
+            (SYS_MGMT, MGMT_OP_LIST, None),
+            (SYS_MGMT, MGMT_OP_INSPECT, None),
+            (SYS_MGMT, MGMT_OP_NODE_INFO, None),
+            (SYS_MGMT, MGMT_OP_CREATE, None),
+            (SYS_MGMT, MGMT_OP_START, None),
+            (SYS_MGMT, MGMT_OP_STOP, None),
+            (SYS_MGMT, MGMT_OP_LOGS, None),
+            (SYS_MGMT, MGMT_OP_AUDIT_DENY, None),
+        ],
+        // **Not enforced.** The IPC calls take a raw endpoint id and never look at the
+        // caller's capabilities, so any native process can use any endpoint. That is a gap,
+        // and it is recorded as one in the Phase 9 plan (D20).
+        CapType::Endpoint { .. } => &[],
+        // No system call takes one of these. They are still tried against every call above.
+        CapType::Null
+        | CapType::Memory { .. }
+        | CapType::Process { .. }
+        | CapType::Irq { .. }
+        | CapType::SharedMemory { .. } => &[],
+    }
+}
+
+/// Every capability-checked system call refuses every capability that is not the one it
+/// needs, with its own "permission denied" error and without anything faulting.
+///
+/// `cap-probe` makes the calls from ring 3. Each is tried with every other type of
+/// capability (holding every right), with handles that name nothing, and with the right type
+/// but without the right it needs.
+///
+/// Then it is tried once with exactly what it needs, and must get *past* the check. The
+/// objects named do not exist, so most of those calls fail too, but for a different reason.
+/// Without this a kernel that refused everything would pass.
+fn test_cap_violations() -> Result<(), &'static str> {
+    use crate::arch::syscall::abi;
+    use crate::cap::{CapHandle, CapRights, CapType, Capability, SOCKET_FACTORY};
+    use crate::ipc::{self, IpcMessage};
+    use crate::process::{self, embedded, server::{spawn_server, ServerConfig}};
+
+    /// One capability of each type, and both kinds of `Socket`. None names a real object.
+    const CAP_SAMPLES: [CapType; 11] = [
+        CapType::Null,
+        CapType::Memory { base: 0, page_count: 1 },
+        CapType::Endpoint { endpoint_id: u64::MAX, badge: 0 },
+        CapType::Process { pid: 0 },
+        CapType::Irq { irq_number: 0 },
+        CapType::SharedMemory { phys_base: 0, size: 4096, owner_pid: 0 },
+        CapType::Filesystem { mount_id: u64::MAX },
+        CapType::FileDescriptor { fd: u64::MAX, mount_id: u64::MAX },
+        CapType::Socket { socket_id: SOCKET_FACTORY },
+        CapType::Socket { socket_id: u64::MAX - 1 },
+        CapType::Management,
+    ];
+    /// `cap-probe`'s answer to a request it does not know.
+    const UNKNOWN_REQUEST: u64 = u64::MAX;
+
+    let faults = crate::fault::faults_recovered();
+    let endpoint = ipc::create_endpoint("cap-probe");
+    let pid = spawn_server(ServerConfig {
+        name: "cap-probe",
+        binary: embedded::CAP_PROBE,
+        fs_endpoint: endpoint,
+        block_endpoint: 0,
+        shared: None,
+        client_shared: None,
+        heap_bytes: 64 * 1024,
+        arg0: 0,
+        arg1: 0,
+        filesystem_mount: None,
+        grant_management: false,
+    });
+
+    // The error this call gives when the capability check, and nothing else, refuses it.
+    let denied = |nr| match nr {
+        abi::SYS_OPEN..=abi::SYS_READDIR => crate::fs::FsError::PermissionDenied.as_syscall_ret(),
+        abi::SYS_MGMT => crate::mgmt::MgmtError::PermissionDenied.as_syscall_ret(),
+        _ => crate::net::socket::SockError::PermissionDenied.as_syscall_ret(),
+    };
+    // Have the probe make the call with a raw handle.
+    let with_handle = |(nr, op, _): CapCheck, handle: u64| {
+        ipc::ipc_call(endpoint, IpcMessage::new([nr, op, handle, 0]), 0)
+            .map(|reply| reply.words[0])
+            .map_err(|_| "the probe did not answer")
+    };
+    // The same with a capability made for this one call.
+    let with_cap = |call: CapCheck, cap_type: CapType, rights: CapRights| {
+        let handle = process::with_cspace_mut(pid, |cspace| {
+            cspace.insert(Capability { cap_type, rights, parent: None })
+        })
+        .and_then(|inserted| inserted.ok())
+        .ok_or("could not give the probe a capability")?;
+        let ret = with_handle(call, handle.as_raw() as u64);
+        process::with_cspace_mut(pid, |cspace| cspace.remove(handle).is_ok());
+        ret
+    };
+
+    let result = (|| {
+        // A handle that was valid once: its slot is free again.
+        let stale: CapHandle = process::with_cspace_mut(pid, |cspace| {
+            let handle = cspace
+                .insert(Capability {
+                    cap_type: CapType::Management,
+                    rights: CapRights::ALL,
+                    parent: None,
+                })
+                .ok()?;
+            cspace.remove(handle).ok()?;
+            Some(handle)
+        })
+        .flatten()
+        .ok_or("could not make a stale handle")?;
+
+        let mut refused = 0;
+        for right_type in CAP_SAMPLES {
+            for &call in calls_accepting(right_type) {
+                let (nr, op, need) = call;
+                let deny = denied(nr);
+
+                for wrong_type in CAP_SAMPLES.into_iter().filter(|t| *t != right_type) {
+                    let ret = with_cap(call, wrong_type, CapRights::ALL)?;
+                    if ret != deny {
+                        println!("[test] syscall {}/{} with {:?}: {:#x}", nr, op, wrong_type, ret);
+                        return Err("a call did not refuse a capability of the wrong type");
+                    }
+                    refused += 1;
+                }
+                for handle in [CapHandle::NULL.as_raw(), stale.as_raw(), u32::MAX] {
+                    let ret = with_handle(call, handle as u64)?;
+                    if ret != deny {
+                        println!("[test] syscall {}/{} with handle {:#x}: {:#x}", nr, op, handle, ret);
+                        return Err("a call did not refuse a handle that names no capability");
+                    }
+                    refused += 1;
+                }
+                if let Some(need) = need {
+                    let rest = CapRights::from_raw(CapRights::ALL.as_raw() & !need.as_raw());
+                    let ret = with_cap(call, right_type, rest)?;
+                    if ret != deny {
+                        println!("[test] syscall {}/{} without {}: {:#x}", nr, op, need, ret);
+                        return Err("a call did not refuse a capability without the right it needs");
+                    }
+                    refused += 1;
+                }
+
+                let ret = with_cap(call, right_type, need.unwrap_or(CapRights::NONE))?;
+                if ret == deny || ret == UNKNOWN_REQUEST {
+                    println!("[test] syscall {}/{} with the right capability: {:#x}", nr, op, ret);
+                    return Err("a call refused the capability it needs (test is vacuous)");
+                }
+            }
+        }
+        println!("[test] {} capability violations refused", refused);
+        Ok(())
+    })();
+
+    process::destroy_process(pid);
+    result?;
+    if crate::fault::faults_recovered() != faults {
+        return Err("a refused call raised a hardware fault");
+    }
+    Ok(())
+}
+
+/// `container::terminate` ends a running container, and nothing that is not one.
+///
+/// The container here never exits by itself, which is the case `docker stop` is for.
+fn test_terminate_kills_a_running_container() -> Result<(), &'static str> {
+    use crate::container::{self, registry::{self, ContainerState}};
+    use crate::linux::{self, elf::SliceSource};
+    use crate::process::{self, embedded, ProcessId};
+    use crate::sched::{self, task::TaskState};
+
+    const ID: &str = "terminate";
+
+    let pid = linux::exec_elf(
+        "fault-smoke",
+        &SliceSource(embedded::FAULT_SMOKE),
+        &["fault-smoke", "spin"],
+        &[],
+    )
+    .map_err(|_| "exec_elf failed")?;
+    let task = process::task_ids(pid).first().copied().ok_or("the process has no task")?;
+    let dead = || matches!(sched::task_state(task), None | Some(TaskState::Dead));
+
+    // A Linux process with no root filesystem is not a container, and neither is the kernel.
+    let stray = container::terminate(pid) || container::terminate(ProcessId::KERNEL);
+    // Now make it one, as `container::create` does.
+    process::set_rootfs_mount(pid, u64::MAX);
+    registry::insert_test_meta_for(ID, ID, "fault-smoke", ContainerState::Running, pid);
+
+    let _ = wait_ticks(10, || false);
+    let was_running = process::exists(pid) && process::exit_status(pid).is_none() && !dead();
+    let terminated = container::terminate(pid);
+    let row = registry::lookup(ID).map(|m| m.state);
+    let survived = process::exists(pid) || !dead() || sched::is_queued(task);
+    let twice = container::terminate(pid);
+    process::destroy_process(pid);
+    registry::remove(ID);
+
+    if stray {
+        return Err("terminate accepted something that is not a container");
+    }
+    if !was_running {
+        return Err("the container was not running before terminate (test is vacuous)");
+    }
+    if !terminated {
+        return Err("terminate refused a running container");
+    }
+    if survived {
+        return Err("the container's process or task outlived terminate");
+    }
+    if row != Some(ContainerState::Exited(137)) {
+        return Err("a terminated container is not reported as exited with 137");
+    }
+    if twice {
+        return Err("terminate succeeded twice on the same container");
+    }
+    Ok(())
+}
+
+/// A process whose first thread has exited is still running while another thread is.
+///
+/// The other half of `test_last_thread_exit_is_recorded`: recording an exit for *any*
+/// thread, rather than the last one, passed every test until 9.5.
+fn test_first_thread_exit_is_not_the_process() -> Result<(), &'static str> {
+    use crate::container::registry::{self, ContainerState};
+    use crate::linux::{self, elf::SliceSource};
+    use crate::process::{self, embedded};
+    use crate::sched::{self, task::TaskState};
+
+    const ID: &str = "first-exits";
+
+    // Masked, so that the first thread is on record before it can run and exit.
+    crate::arch::irq::disable();
+    let started = linux::exec_elf(
+        "fault-smoke",
+        &SliceSource(embedded::FAULT_SMOKE),
+        &["fault-smoke", "first-exits"],
+        &[],
+    )
+    .map(|pid| {
+        registry::insert_test_meta_for(ID, ID, "fault-smoke", ContainerState::Running, pid);
+        (pid, process::task_ids(pid))
+    });
+    crate::arch::irq::enable();
+    let (pid, tasks) = started.map_err(|_| "exec_elf failed")?;
+    let first = tasks[0];
+
+    let dead = |task| matches!(sched::task_state(task), None | Some(TaskState::Dead));
+    let first_exited = wait_ticks(SERVER_READY_TIMEOUT_TICKS, || dead(first));
+    let _ = wait_ticks(5, || false);
+    let left = process::task_ids(pid);
+    let sibling_alive = left.len() == 1 && left[0] != first && !dead(left[0]);
+    let status = process::exit_status(pid);
+    let row = registry::lookup(ID).map(|m| m.state);
+    process::destroy_process(pid);
+    registry::remove(ID);
+
+    if !first_exited {
+        return Err("the first thread never exited");
+    }
+    if !sibling_alive {
+        return Err("the second thread is not running (test is vacuous)");
+    }
+    if status.is_some() || row != Some(ContainerState::Running) {
+        return Err("the process was reported as exited while a thread was still running");
+    }
+    Ok(())
 }
