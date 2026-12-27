@@ -179,6 +179,7 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_terminate_kills_a_running_container", func: test_terminate_kills_a_running_container },
     TestCase { name: "test_first_thread_exit_is_not_the_process", func: test_first_thread_exit_is_not_the_process },
     TestCase { name: "test_doomed_task_never_runs", func: test_doomed_task_never_runs },
+    TestCase { name: "test_readonly_mount_opens_readonly_files", func: test_readonly_mount_opens_readonly_files },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -304,7 +305,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 73;
+const SUITE_SIZE: usize = 74;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -4521,6 +4522,24 @@ fn bring_up_ext2_mount(block_name: &'static str, ep_name: &'static str) -> Resul
     Ok(crate::fs::register_mount(fs_ep, client))
 }
 
+/// An ext2 mount for tests that do not need one of their own. Brought up by whichever of them
+/// runs first.
+///
+/// Block servers never exit and the kernel has slots for 16, which the suite would otherwise
+/// go past. The tests that share this must not depend on what another one left on the disk.
+fn shared_ext2_mount() -> Result<u64, &'static str> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static MOUNT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    let existing = MOUNT.load(Ordering::SeqCst);
+    if existing != u64::MAX {
+        return Ok(existing);
+    }
+    let mount = bring_up_ext2_mount("ext2-disk-shared", "ext2-shared")?;
+    MOUNT.store(mount, Ordering::SeqCst);
+    Ok(mount)
+}
+
 /// Test the Phase 5.5 container runtime end to end: synthesize an image whose
 /// entrypoint `/init` is a real Linux ELF, assemble its rootfs on an ext2 mount,
 /// launch it as a capability-isolated Linux container, and verify it ran and
@@ -6459,7 +6478,7 @@ fn test_start_keeps_an_early_exit() -> Result<(), &'static str> {
 
     const ID: &str = "early-exit";
 
-    let mount = bring_up_ext2_mount("ext2-disk-earlyexit", "ext2-earlyexit")?;
+    let mount = shared_ext2_mount()?;
     let pid = container::create(&exit_mode_bundle(), mount).map_err(|_| "container::create failed")?;
     registry::insert_test_meta_for(ID, ID, "fault-smoke", ContainerState::Created, pid);
 
@@ -7268,4 +7287,60 @@ fn test_doomed_task_never_runs() -> Result<(), &'static str> {
         return Err("the process or its task outlived destroy_process");
     }
     Ok(())
+}
+
+/// A file opened through a read-only `Filesystem` capability cannot be written.
+///
+/// `vfs_open` used to give every descriptor `READ | WRITE`, whatever the mount capability
+/// allowed, so read-only access to a mount was no restriction at all.
+///
+/// The same write is then made through a read-write capability and must succeed. Without
+/// that, a filesystem that refuses every write would pass this test too. It writes back the
+/// bytes that are already there, so the file is unchanged.
+fn test_readonly_mount_opens_readonly_files() -> Result<(), &'static str> {
+    use crate::cap::{CapHandle, CapRights, CapType, Capability};
+    use crate::fs::{self, FsError};
+    use crate::process;
+
+    const PATH: &[u8] = b"/hello.txt";
+
+    let mount_id = shared_ext2_mount()?;
+    let (pid, _) = process::create_process("readonly-mount", None);
+
+    let result = (|| {
+        let open_with = |rights: CapRights| -> Result<CapHandle, &'static str> {
+            let mount = process::with_cspace_mut(pid, |cspace| {
+                cspace.insert(Capability {
+                    cap_type: CapType::Filesystem { mount_id },
+                    rights,
+                    parent: None,
+                })
+            })
+            .ok_or("no cspace")?
+            .map_err(|_| "could not grant the mount")?;
+            fs::vfs_open(pid, mount, PATH)
+                .map(CapHandle::from_raw)
+                .map_err(|_| "could not open the file")
+        };
+
+        let read_only = open_with(CapRights::READ)?;
+        let mut before = [0u8; 8];
+        if fs::vfs_read(pid, read_only, 0, &mut before) != Ok(before.len()) {
+            return Err("a file from a read-only mount could not be read");
+        }
+        match fs::vfs_write(pid, read_only, 0, &before) {
+            Err(FsError::PermissionDenied) => {}
+            Ok(_) => return Err("a file from a read-only mount was written"),
+            Err(_) => return Err("the write was refused, but not for lack of permission"),
+        }
+
+        let read_write = open_with(CapRights::READ | CapRights::WRITE)?;
+        if fs::vfs_write(pid, read_write, 0, &before) != Ok(before.len()) {
+            return Err("a file from a read-write mount could not be written");
+        }
+        Ok(())
+    })();
+
+    process::destroy_process(pid);
+    result
 }
