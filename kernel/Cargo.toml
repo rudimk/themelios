@@ -12,6 +12,11 @@ description = "ThemeliOS — an experimental capability-based microkernel"
 # with the isa-debug-exit device for programmatic exit code reporting.
 test = []
 
+# When enabled, the kernel counts IPC messages, system calls, frames and context switches,
+# and runs the measured workloads in `bench.rs` instead of the test suite. Used by
+# `cargo xtask bench`. Includes `test` for the helpers the workloads share with the suite.
+bench = ["test"]
+
 [dependencies]
 # Limine boot protocol crate — provides the data structures and request types
 # that the Limine bootloader uses to communicate with the kernel at boot time.

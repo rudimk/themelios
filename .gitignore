@@ -18,6 +18,8 @@
 /servers/confine-smoke/target/
 # Fault-provoking smoke-test binary — detached workspace, own target dir
 /servers/fault-smoke/target/
+# Load-generating benchmark payload — detached workspace, own target dir
+/servers/load-smoke/target/
 
 # Editor files
 *.swp

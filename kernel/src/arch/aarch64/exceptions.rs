@@ -484,6 +484,8 @@ pub unsafe extern "C" fn aarch64_exception_entry(frame: &mut ExceptionFrame, tag
             // and when this task is resumed it unwinds back through here on that same
             // stack and `eret`s exactly where it left off.
             if reschedule && crate::sched::is_initialized() {
+                #[cfg(feature = "bench")]
+                crate::bench::enter_timer_schedule();
                 crate::sched::schedule();
             }
 

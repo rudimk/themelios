@@ -20,6 +20,8 @@
 //!
 //! The `cargo xt` alias also works (defined in `.cargo/config.toml`).
 
+mod bench;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -329,7 +331,7 @@ const SERVER_BINARIES: &[&str] = &[
     "cap-probe",
 ];
 
-/// The seven detached smoke crates, built as real ELFs rather than flat binaries.
+/// The eight detached smoke crates, built as real ELFs rather than flat binaries.
 ///
 /// Kept as a named list so `build_servers` and the hash manifest walk the same set; they
 /// used to be six open-coded calls, which is how a list drifts from the thing that checks
@@ -342,6 +344,7 @@ const SERVER_ELFS_X86: &[&str] = &[
     "isolation-smoke",  // 5.7 container-isolation test
     "confine-smoke",    // 6.1b rootfs-confinement test
     "fault-smoke",      // 9.4 fault provocations, selected by argv[1]
+    "load-smoke",       // 9.6 benchmark loads, selected by argv[1]
 ];
 
 /// The detached smoke crates that build for **aarch64** — all of them, since Phase 8.9.
@@ -364,6 +367,7 @@ const SERVER_ELFS_ARM64: &[&str] = &[
     "isolation-smoke",
     "confine-smoke",
     "fault-smoke",
+    "load-smoke",
 ];
 
 /// The detached smoke crates to build for a given kernel target.
@@ -429,6 +433,19 @@ fn remap_flags() -> String {
     // The placeholders are arbitrary but must be stable; they appear verbatim in the
     // shipped blobs' panic strings, so they are chosen to read sensibly there.
     format!("--remap-path-prefix={cargo_home}=/cargo --remap-path-prefix={sysroot}=/rust")
+}
+
+/// The same remapping as [`remap_flags`], as arguments for a **kernel** build.
+///
+/// The kernel's panic locations carry the same absolute paths into `.rodata`, so without this
+/// its size depends on the length of the builder's home directory.
+///
+/// Passed through `--config` and not `RUSTFLAGS`, because `RUSTFLAGS` replaces the flags in
+/// `.cargo/config.toml` and the kernel's linker script is one of them. Cargo joins arrays
+/// given with `--config` to the ones in the file.
+fn kernel_remap_args(target: &str) -> [String; 2] {
+    let flags: Vec<String> = remap_flags().split(' ').map(|f| format!("{f:?}")).collect();
+    ["--config".to_string(), format!("target.{target}.rustflags=[{}]", flags.join(", "))]
 }
 
 /// The host paths that must not appear in a staged blob.
@@ -963,6 +980,8 @@ const FATAL_SIGNATURES: &[&str] = &[
     // halts, so without this scan a panic surfaced only as a 180 s timeout reading "may be
     // hung" — with the panic message sitting unread in a stream the harness never held.
     "KERNEL PANIC",
+    // A workload in the benchmark kernel that did not do what it should (`kernel/src/bench.rs`).
+    "[bench] FAILED",
     // amd64's unrecoverable-exception path (`arch/x86_64/idt.rs`): every vector but `#BP`.
     // The line the aarch64 list had no reason to carry and the one Phase 9 most needs seen:
     // until 9.2, a ring-3 fault on amd64 ends here.
@@ -1473,6 +1492,7 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
 
     let status = Command::new("cargo")
         .current_dir(root)
+        .args(kernel_remap_args(target))
         .args([
             "build",
             "--package", "themelios",
@@ -2279,6 +2299,7 @@ fn cmd_arm64_smoke(_args: &[String]) {
     println!("Building the aarch64 kernel for the boot smoke...");
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args("aarch64-unknown-none-softfloat"))
         .args([
             "build", "--package", "themelios", "--target", "aarch64-unknown-none-softfloat",
             BUILD_STD, BUILD_STD_FEATURES,
@@ -2400,6 +2421,7 @@ fn cmd_arm64_shell_smoke(_args: &[String]) {
     println!("Building the aarch64 kernel for the filesystem smoke...");
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args("aarch64-unknown-none-softfloat"))
         .args([
             "build", "--package", "themelios", "--target", "aarch64-unknown-none-softfloat",
             BUILD_STD, BUILD_STD_FEATURES,
@@ -3264,6 +3286,7 @@ fn cmd_build(args: &[String]) {
     //   (memcpy, memset, etc.) that the compiler may generate calls to.
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args(target))
         .args([
             "build",
             "--package", "themelios",
@@ -3464,6 +3487,7 @@ fn cmd_test(args: &[String]) {
     // Build the kernel with the test feature enabled.
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args(target))
         .args([
             "build",
             "--package", "themelios",
@@ -3762,6 +3786,7 @@ fn cmd_arm64_gate(_args: &[String]) {
     println!("Compiling the kernel for aarch64-unknown-none-softfloat (arm64 kernel gate)...");
     let kstatus = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args("aarch64-unknown-none-softfloat"))
         .args([
             "build",
             "--package", "themelios",
@@ -4044,11 +4069,12 @@ mod tests {
     #[test]
     fn staged_set_is_complete() {
         for (target, elfs) in [
-            ("x86_64-unknown-none", 7),
-            // Seven on both since 9.4 added `fault-smoke`. Six on both as of 8.9, which wrote
+            ("x86_64-unknown-none", 8),
+            // Eight on both since 9.6 added `load-smoke`, and seven since 9.4 added
+            // `fault-smoke`. Six on both as of 8.9, which wrote
             // the five Linux-personality crates' aarch64 `_start` routines; it was 1 from 8.5c
             // to 8.8.
-            ("aarch64-unknown-none-softfloat", 7),
+            ("aarch64-unknown-none-softfloat", 8),
         ] {
             let staged = super::staged_artifacts(target);
             assert_eq!(
@@ -4609,6 +4635,8 @@ Commands:
     test     Build and run tests in QEMU
     image    Create the SquashFS root and ext2 data disk images
     docs     Build mdbook and rustdoc
+    bench    Count IPC messages, system calls, frames and context switches for a fixed set
+             of workloads, measure the kernel's size, and write target/bench-<arch>.json
     verify-servers   Build the userspace servers and check the staged blobs against the
                      committed hash manifest (xtask/servers-<arch>.sha256).
                      Pass --update to regenerate the manifest after an intended change.
@@ -4659,6 +4687,7 @@ const COMMANDS: &[(&str, CommandFn)] = &[
     ("test", cmd_test),
     ("image", cmd_image),
     ("docs", cmd_docs),
+    ("bench", bench::cmd_bench),
     ("verify-servers", cmd_verify_servers),
     ("arm64-gate", cmd_arm64_gate),
     ("arm64-smoke", cmd_arm64_smoke),

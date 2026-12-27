@@ -1,0 +1,19 @@
+# Load-generating container payload, used by `cargo xtask bench`.
+#
+# A ring-3 Linux-ABI program whose first argument selects a kind of load: memory, files, or
+# running next to other containers. Built as a real ET_EXEC (detached crate; see
+# servers/elf-smoke).
+[workspace]
+
+[package]
+name = "load-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "load-smoke"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"

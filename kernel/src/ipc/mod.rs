@@ -256,6 +256,8 @@ pub fn destroy_endpoint(endpoint_id: u64) -> bool {
 /// field, set at grant time. The receiver can identify the sender
 /// by checking the badge without trusting user-supplied data.
 pub fn ipc_send(endpoint_id: u64, mut message: IpcMessage, badge: u64) -> Result<(), IpcError> {
+    #[cfg(feature = "bench")]
+    crate::bench::count_ipc_message();
     message.badge = badge;
     let current_task = sched::current_task_id();
 
@@ -433,6 +435,8 @@ pub fn ipc_try_receive(endpoint_id: u64) -> Result<Option<IpcMessage>, IpcError>
 ///
 /// Returns the reply message.
 pub fn ipc_call(endpoint_id: u64, mut message: IpcMessage, badge: u64) -> Result<IpcMessage, IpcError> {
+    #[cfg(feature = "bench")]
+    crate::bench::count_ipc_message();
     message.badge = badge;
     let current_task = sched::current_task_id();
 
@@ -497,6 +501,8 @@ pub fn ipc_call(endpoint_id: u64, mut message: IpcMessage, badge: u64) -> Result
 /// The reply token is single-use: after the reply is delivered, the
 /// caller's wait entry is removed from the endpoint.
 pub fn ipc_reply(endpoint_id: u64, reply_token: u64, reply_msg: IpcMessage) -> Result<(), IpcError> {
+    #[cfg(feature = "bench")]
+    crate::bench::count_ipc_message();
     // Audit log the reply.
     audit::log_event(
         sched::current_process_id(),

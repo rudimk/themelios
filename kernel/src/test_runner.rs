@@ -3775,7 +3775,7 @@ const SERVER_READY_TIMEOUT_TICKS: u64 = 1_000;
 /// every fast run the extra yields. `ipc::endpoint_has_receiver` answers the actual
 /// question — *is the server parked?* — so the common case returns as soon as it is true,
 /// and the bad case ends in a named failure at a fixed wall-clock bound.
-fn await_server_ready(endpoint: u64, what: &'static str) -> Result<(), &'static str> {
+pub(crate) fn await_server_ready(endpoint: u64, what: &'static str) -> Result<(), &'static str> {
     if wait_ticks(SERVER_READY_TIMEOUT_TICKS, || {
         crate::ipc::endpoint_has_receiver(endpoint)
     }) {
@@ -4376,7 +4376,7 @@ fn tar_header(name: &str, size: usize, typeflag: u8) -> [u8; 512] {
 }
 
 /// Assemble a tar archive from `(name, data, typeflag)` entries (test helper).
-fn make_tar(entries: &[(&str, &[u8], u8)]) -> alloc::vec::Vec<u8> {
+pub(crate) fn make_tar(entries: &[(&str, &[u8], u8)]) -> alloc::vec::Vec<u8> {
     let mut out = alloc::vec::Vec::new();
     for (name, data, tf) in entries {
         out.extend_from_slice(&tar_header(name, data.len(), *tf));
@@ -4475,7 +4475,7 @@ fn test_oci_unpack() -> Result<(), &'static str> {
 /// at ring 3 and registers a mount, both of which aarch64 has had since 8.5d and 8.6
 /// respectively — `test_ext2_read` and friends have been driving the same code from their
 /// own open-coded copies of this sequence since then.
-fn bring_up_ext2_mount(block_name: &'static str, ep_name: &'static str) -> Result<u64, &'static str> {
+pub(crate) fn bring_up_ext2_mount(block_name: &'static str, ep_name: &'static str) -> Result<u64, &'static str> {
     use alloc::boxed::Box;
     use crate::drivers::block::BlockDevice;
     use crate::drivers::virtio::blk::VirtioBlk;

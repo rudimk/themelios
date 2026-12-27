@@ -434,6 +434,9 @@ pub fn schedule() {
         "schedule() entered with interrupts unmasked"
     );
 
+    #[cfg(feature = "bench")]
+    let from_timer = crate::bench::take_timer_schedule();
+
     // Extract the context pointers while holding the scheduler lock,
     // then release the lock before doing the actual context switch.
     // We release the lock so the new task doesn't inherit a held lock
@@ -682,6 +685,8 @@ pub fn schedule() {
         // observe the block half-updated.
         unsafe {
             crate::arch::aarch64::percpu::on_context_switch(next_id as u64, top, limit);
+            #[cfg(feature = "bench")]
+            crate::bench::count_switch(from_timer);
             // SAFETY: Both pointers are valid (checked above), point to stable
             // memory (Vec buffer with interrupts disabled), and the new task's
             // stack contains valid saved registers.
@@ -691,6 +696,8 @@ pub fn schedule() {
 
     #[cfg(not(target_arch = "aarch64"))]
     if let Some((old_ctx, new_ctx)) = switch_info {
+        #[cfg(feature = "bench")]
+        crate::bench::count_switch(from_timer);
         // SAFETY: Both pointers are valid (checked above), point to stable
         // memory (Vec buffer with interrupts disabled), and the new task's
         // stack contains valid saved registers.

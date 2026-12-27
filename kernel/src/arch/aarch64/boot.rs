@@ -551,8 +551,13 @@ pub fn kmain_aarch64(
     #[cfg(feature = "test")]
     {
         crate::println!();
-        crate::println!("Running in test mode...");
-        crate::test_runner::run_tests();
+        #[cfg(feature = "bench")]
+        crate::bench::run();
+        #[cfg(not(feature = "bench"))]
+        {
+            crate::println!("Running in test mode...");
+            crate::test_runner::run_tests();
+        }
         // Does not return — PSCI powers the machine off.
     }
 

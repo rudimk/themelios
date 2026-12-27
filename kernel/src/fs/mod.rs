@@ -131,6 +131,12 @@ struct Mount {
     client_region: SharedRegion,
 }
 
+/// The endpoint of the server behind `mount_id`. The benchmark waits on it between workloads.
+#[cfg(feature = "bench")]
+pub fn mount_endpoint(mount_id: u64) -> Option<u64> {
+    MOUNTS.lock().iter().find(|m| m.mount_id == mount_id).map(|m| m.fs_endpoint)
+}
+
 /// The global mount table.
 static MOUNTS: InterruptMutex<Vec<Mount>> = InterruptMutex::new(Vec::new());
 
