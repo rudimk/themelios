@@ -20,6 +20,8 @@
 //!
 //! The `cargo xt` alias also works (defined in `.cargo/config.toml`).
 
+mod bench;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -4633,6 +4635,8 @@ Commands:
     test     Build and run tests in QEMU
     image    Create the SquashFS root and ext2 data disk images
     docs     Build mdbook and rustdoc
+    bench    Count IPC messages, system calls, frames and context switches for a fixed set
+             of workloads, measure the kernel's size, and write target/bench-<arch>.json
     verify-servers   Build the userspace servers and check the staged blobs against the
                      committed hash manifest (xtask/servers-<arch>.sha256).
                      Pass --update to regenerate the manifest after an intended change.
@@ -4683,6 +4687,7 @@ const COMMANDS: &[(&str, CommandFn)] = &[
     ("test", cmd_test),
     ("image", cmd_image),
     ("docs", cmd_docs),
+    ("bench", bench::cmd_bench),
     ("verify-servers", cmd_verify_servers),
     ("arm64-gate", cmd_arm64_gate),
     ("arm64-smoke", cmd_arm64_smoke),
