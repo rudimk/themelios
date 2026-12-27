@@ -7,6 +7,7 @@
 //! | `argv[1]`        | what it does                         | amd64      | aarch64 `ESR.EC` |
 //! |------------------|--------------------------------------|------------|------------------|
 //! | `exit`           | plain `exit(42)`, no fault           | -          | -                |
+//! | `memory`         | hostile `brk` / `mmap` / `writev`, no fault | -   | -                |
 //! | `store-unmapped` | store to [`UNMAPPED_VADDR`]          | `#PF` (14) | `0x24`           |
 //! | `read-kernel`    | load from [`KERNEL_VADDR`]           | `#PF` (14) | `0x24`           |
 //! | `write-text`     | store over its own first instruction | `#PF` (14) | `0x24`           |
@@ -89,9 +90,10 @@ const MODE_WRITE_TEXT: u64 = 4;
 const MODE_EXEC_STACK: u64 = 5;
 const MODE_UNDEFINED: u64 = 6;
 const MODE_PRIVILEGED: u64 = 7;
+const MODE_MEMORY: u64 = 8;
 
 /// Every mode name, NUL-terminated as `argv` strings are, with its id.
-static MODES: [(&[u8], u64); 7] = [
+static MODES: [(&[u8], u64); 8] = [
     (b"exit\0", MODE_EXIT),
     (b"store-unmapped\0", MODE_STORE_UNMAPPED),
     (b"read-kernel\0", MODE_READ_KERNEL),
@@ -99,6 +101,7 @@ static MODES: [(&[u8], u64); 7] = [
     (b"exec-stack\0", MODE_EXEC_STACK),
     (b"undefined\0", MODE_UNDEFINED),
     (b"privileged\0", MODE_PRIVILEGED),
+    (b"memory\0", MODE_MEMORY),
 ];
 
 /// Map `argv[1]` to a mode id, or 0 if it is missing or unknown.
@@ -133,6 +136,91 @@ unsafe extern "C" fn select_mode(sp: *const u64) -> u64 {
     0
 }
 
+/// Make one Linux syscall with up to four arguments.
+fn syscall(nr: u64, a: [u64; 4]) -> u64 {
+    let ret: u64;
+    // SAFETY: the Linux syscall ABI of each architecture. The pointers passed by the callers
+    // below are either valid for the call or deliberately bad, which is the kernel's to check.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") nr => ret, in("rdi") a[0], in("rsi") a[1],
+            in("rdx") a[2], in("r10") a[3], in("r8") u64::MAX, in("r9") 0u64,
+            lateout("rcx") _, lateout("r11") _);
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("svc #0", in("x8") nr, inlateout("x0") a[0] => ret, in("x1") a[1],
+            in("x2") a[2], in("x3") a[3], in("x4") u64::MAX, in("x5") 0u64);
+    }
+    ret
+}
+
+/// The `memory` mode: ask `brk`, `mmap` and `writev` for things no kernel should grant, and
+/// check that each is refused and that ordinary requests still work afterwards.
+///
+/// Returns the exit status: [`EXIT_MODE_STATUS`] if every check held, or the number of the
+/// first that did not. Several of these used to panic the kernel, in which case nothing is
+/// returned at all.
+#[no_mangle]
+extern "C" fn memory_calls() -> u64 {
+    /// The kernel's per-process limit (`MAX_ANON_PAGES`), in bytes.
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    const ENOMEM: u64 = -12i64 as u64;
+    const EINVAL: u64 = -22i64 as u64;
+    /// `MAP_PRIVATE | MAP_ANONYMOUS`.
+    const ANON: u64 = 0x22;
+    let brk = |addr| syscall(nr::SYS_BRK, [addr, 0, 0, 0]);
+    let mmap = |len| syscall(nr::SYS_MMAP, [0, len, 3, ANON]);
+
+    let base = brk(0);
+    let grown = base + 0x2000;
+    let probe = (base + 0x1800) as *mut u8;
+    if brk(grown) != grown {
+        return 10;
+    }
+    // SAFETY: inside the two heap pages just granted.
+    unsafe { probe.write_volatile(0xAA) };
+    // Shrink, then grow over the same pages: once a kernel panic.
+    if brk(base) != base {
+        return 11;
+    }
+    if brk(grown) != grown {
+        return 12;
+    }
+    // SAFETY: the heap covers it again. Memory from `brk` must read as zero.
+    if unsafe { probe.read_volatile() } != 0 {
+        return 13;
+    }
+    // Each must leave the break where it is. The first two overflow when rounded up, the
+    // third is a kernel address and the fourth is one page over the limit.
+    if brk(u64::MAX) != grown || brk(u64::MAX - 0xFFF) != grown {
+        return 14;
+    }
+    if brk(KERNEL_VADDR) != grown || brk(base + LIMIT + 0x1000) != grown {
+        return 15;
+    }
+    if mmap(u64::MAX) != ENOMEM || mmap(1 << 47) != ENOMEM || mmap(LIMIT + 0x1000) != ENOMEM {
+        return 16;
+    }
+    // The limit covers `brk` and `mmap` together, and two heap pages are already in use.
+    if mmap(LIMIT) != ENOMEM {
+        return 17;
+    }
+    // A reasonable request still works after all of that.
+    let page = mmap(0x1000);
+    if page > ENOMEM - 0x1000 {
+        return 18;
+    }
+    // SAFETY: the page just mapped.
+    unsafe { (page as *mut u64).write_volatile(1) };
+    // 16 bytes times this count overflows: once a kernel panic too.
+    if syscall(nr::SYS_WRITEV, [1, page, u64::MAX, 0]) != EINVAL {
+        return 19;
+    }
+    EXIT_MODE_STATUS
+}
+
 // x86_64. The dispatcher leaves the mode id in `rax`; each provocation, if it survives,
 // falls into label 90, which reports that nothing faulted.
 #[cfg(target_arch = "x86_64")]
@@ -156,6 +244,8 @@ core::arch::global_asm!(
     "    je   60f",
     "    cmp  rax, {m_priv}",
     "    je   70f",
+    "    cmp  rax, {m_mem}",
+    "    je   80f",
     "    mov  edi, {st_unknown}",
     "    jmp  91f",
 
@@ -194,6 +284,12 @@ core::arch::global_asm!(
 
     // ---- privileged: `cli` with CPL 3 > IOPL 0 is #GP ----
     "70: cli",
+    "    jmp  90f",
+
+    // ---- memory: every check is in Rust, and its verdict is the exit status ----
+    "80: call {memory}",
+    "    mov  rdi, rax",
+    "    jmp  91f",
 
     // ---- nothing faulted ----
     "90: mov  edi, {st_no_fault}",
@@ -201,6 +297,7 @@ core::arch::global_asm!(
     "    syscall",
     "1:  jmp  1b",                   // never reached
     select = sym select_mode,
+    memory = sym memory_calls,
     m_exit = const MODE_EXIT,
     m_store = const MODE_STORE_UNMAPPED,
     m_read = const MODE_READ_KERNEL,
@@ -208,6 +305,7 @@ core::arch::global_asm!(
     m_stack = const MODE_EXEC_STACK,
     m_undef = const MODE_UNDEFINED,
     m_priv = const MODE_PRIVILEGED,
+    m_mem = const MODE_MEMORY,
     st_exit = const EXIT_MODE_STATUS,
     st_unknown = const UNKNOWN_MODE_STATUS,
     st_no_fault = const NO_FAULT_STATUS,
@@ -239,6 +337,8 @@ core::arch::global_asm!(
     "    b.eq 60f",
     "    cmp  x0, {m_priv}",
     "    b.eq 70f",
+    "    cmp  x0, {m_mem}",
+    "    b.eq 80f",
     "    mov  x0, {st_unknown}",
     "    b    91f",
 
@@ -283,6 +383,11 @@ core::arch::global_asm!(
 
     // ---- privileged: mask IRQs, trapped at EL0 because SCTLR_EL1.UMA is 0 ----
     "70: msr  daifset, #2",
+    "    b    90f",
+
+    // ---- memory: every check is in Rust, and its verdict is the exit status ----
+    "80: bl   {memory}",
+    "    b    91f",
 
     // ---- nothing faulted ----
     "90: mov  x0, {st_no_fault}",
@@ -290,6 +395,7 @@ core::arch::global_asm!(
     "    svc  #0",
     "1:  b    1b",                   // never reached
     select = sym select_mode,
+    memory = sym memory_calls,
     m_exit = const MODE_EXIT,
     m_store = const MODE_STORE_UNMAPPED,
     m_read = const MODE_READ_KERNEL,
@@ -297,6 +403,7 @@ core::arch::global_asm!(
     m_stack = const MODE_EXEC_STACK,
     m_undef = const MODE_UNDEFINED,
     m_priv = const MODE_PRIVILEGED,
+    m_mem = const MODE_MEMORY,
     st_exit = const EXIT_MODE_STATUS,
     st_unknown = const UNKNOWN_MODE_STATUS,
     st_no_fault = const NO_FAULT_STATUS,

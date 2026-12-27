@@ -29,7 +29,7 @@ use crate::arch::syscall::{copy_from_user, copy_to_user, user_range_ok, SyscallF
 use super::nr::*;
 use crate::mm::addr::VirtAddr;
 use crate::mm::page_table::PageFlags;
-use crate::process::{self, LINUX_BRK_BASE, LINUX_MMAP_BASE};
+use crate::process::{self, LINUX_BRK_BASE};
 
 extern crate alloc;
 
@@ -48,6 +48,9 @@ const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
 const ENOSYS: i64 = 38;
+
+/// The most buffers one `writev` may name, as on Linux.
+const IOV_MAX: u64 = 1024;
 
 /// Encode `-errno` as the `u64` the caller reads back in `rax`.
 fn err(e: i64) -> u64 {
@@ -219,6 +222,10 @@ fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> u64 {
     if fd != 1 && fd != 2 {
         return err(EBADF);
     }
+    // Linux's own limit. It also keeps `count * 16` below from overflowing.
+    if iovcnt > IOV_MAX {
+        return err(EINVAL);
+    }
     let count = iovcnt as usize;
     // Each iovec is { iov_base: u64, iov_len: u64 } (16 bytes).
     let table = match copy_from_user(iov, count * 16) {
@@ -243,65 +250,157 @@ fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> u64 {
     total
 }
 
+/// The most `brk` and `mmap` memory one process may hold, in pages: 64 MiB.
+///
+/// Without a limit, one container could take every frame in the machine. `munmap` and a
+/// shrinking `brk` do not give pages back (see [`sys_brk`]), so this bounds what a process
+/// has ever asked for, not what it is using now.
+const MAX_ANON_PAGES: u64 = 64 * 1024 * 1024 / crate::mm::PAGE_SIZE;
+
+/// Frames that `brk` and `mmap` leave free for the kernel: 4 MiB.
+///
+/// The kernel does not survive running out: `ensure_table`, for one, panics. The per-process
+/// limit cannot prevent that by itself, because several containers can each stay inside it.
+const ANON_RESERVE_FRAMES: usize = 1024;
+
+/// Test-only replacement for [`ANON_RESERVE_FRAMES`] (0 means "use the constant"), so that a
+/// test can make memory run out part way through a request without using it all up.
+#[cfg(feature = "test")]
+pub static TEST_RESERVE_FRAMES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// How many frames `brk` and `mmap` must leave free.
+fn reserve_frames() -> usize {
+    #[cfg(feature = "test")]
+    {
+        let forced = TEST_RESERVE_FRAMES.load(core::sync::atomic::Ordering::SeqCst);
+        if forced != 0 {
+            return forced;
+        }
+    }
+    ANON_RESERVE_FRAMES
+}
+
+/// Round a byte count up to whole pages. `None` if that overflows.
+fn pages_for(len: u64) -> Option<u64> {
+    Some(len.checked_add(crate::mm::PAGE_SIZE - 1)? / crate::mm::PAGE_SIZE)
+}
+
 /// Map `pages` fresh, zeroed, user pages at `vaddr` in process `pid` with `flags`.
-/// Returns false if a frame allocation or the address-space lookup fails.
-fn map_anon_pages(pid: process::ProcessId, vaddr: u64, pages: usize, flags: PageFlags) -> bool {
+///
+/// **All or nothing.** If memory runs out part way, the pages already mapped are unmapped
+/// and freed before this returns `false`. The caller then leaves its own bookkeeping alone,
+/// so the next request covers the same addresses again, and `map_page` panics on an address
+/// that is already mapped.
+fn map_anon_pages(pid: process::ProcessId, vaddr: u64, pages: u64, flags: PageFlags) -> bool {
     let page = crate::mm::PAGE_SIZE;
     for i in 0..pages {
-        let phys = match crate::mm::frame::allocate_frame() {
-            Some(p) => p,
-            None => return false,
+        // Checked for every page, not once up front: page tables come out of the same pool.
+        let phys = if crate::mm::frame::free_frame_count() > reserve_frames() {
+            crate::mm::frame::allocate_frame()
+        } else {
+            None
+        };
+        let Some(phys) = phys else {
+            unmap_anon_pages(pid, vaddr, i);
+            return false;
         };
         // SAFETY: fresh HHDM-mapped frame, exclusively owned.
         unsafe {
             core::ptr::write_bytes(phys.to_virt().as_mut_ptr::<u8>(), 0, page as usize);
         }
         let ok = process::with_address_space(pid, |a| {
-            a.map_page(VirtAddr::new(vaddr + i as u64 * page), phys, flags);
+            a.map_page(VirtAddr::new(vaddr + i * page), phys, flags);
         })
         .is_some();
         if !ok {
+            crate::mm::frame::deallocate_frame(phys);
             return false;
         }
     }
     true
 }
 
-/// `brk(addr)` — grow/query the program break. Returns the (possibly new) break;
-/// on failure, returns the *current* break unchanged (the Linux contract).
-fn sys_brk(pid: process::ProcessId, addr: u64) -> u64 {
-    let page = crate::mm::PAGE_SIZE;
-    // Initialise the break on first use.
-    let mut cur = process::get_brk(pid);
-    if cur == 0 {
-        cur = LINUX_BRK_BASE;
-        process::set_brk(pid, cur);
-    }
-    // Query, or an out-of-range request → no change.
-    if addr == 0 || addr < LINUX_BRK_BASE {
-        return cur;
-    }
-    if addr > cur {
-        // Map any pages between the old and new page-aligned tops.
-        let old_top = (cur + page - 1) & !(page - 1);
-        let new_top = (addr + page - 1) & !(page - 1);
-        if new_top > old_top {
-            let pages = ((new_top - old_top) / page) as usize;
-            let flags =
-                PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
-            if !map_anon_pages(pid, old_top, pages, flags) {
-                return cur; // out of memory — leave the break where it was
+/// Undo the first `pages` pages of a [`map_anon_pages`] call that could not finish.
+fn unmap_anon_pages(pid: process::ProcessId, vaddr: u64, pages: u64) {
+    process::with_address_space(pid, |a| {
+        for i in 0..pages {
+            if let Some(phys) = a.unmap_page(VirtAddr::new(vaddr + i * crate::mm::PAGE_SIZE)) {
+                crate::mm::frame::deallocate_frame(phys);
             }
         }
+    });
+}
+
+/// Zero the mapped user bytes `[lo, hi)` of process `pid`, through the HHDM.
+fn zero_user_range(pid: process::ProcessId, lo: u64, hi: u64) {
+    let page = crate::mm::PAGE_SIZE;
+    process::with_address_space(pid, |a| {
+        let mut at = lo;
+        while at < hi {
+            let base = at & !(page - 1);
+            let end = hi.min(base + page);
+            if let Some(phys) = a.translate(VirtAddr::new(base)) {
+                // SAFETY: `phys` is the frame this process has mapped at `base`, reachable
+                // through the HHDM, and `[at, end)` stays inside that one page.
+                unsafe {
+                    core::ptr::write_bytes(
+                        phys.to_virt().as_mut_ptr::<u8>().add((at - base) as usize),
+                        0,
+                        (end - at) as usize,
+                    );
+                }
+            }
+            at = end;
+        }
+    });
+}
+
+/// `brk(addr)` — grow/query the program break. Returns the (possibly new) break;
+/// on failure, returns the *current* break unchanged (the Linux contract).
+///
+/// Shrinking keeps the pages mapped, and `LinuxMem::brk_top` remembers how far they reach, so
+/// growing again maps only what is missing. The bytes given up are zeroed on the way down,
+/// because a program may assume that memory it gets from `brk` reads as zero.
+///
+/// `addr` is whatever userspace passed. The break and the limit are the only values it is
+/// compared with before any arithmetic, so no value of it can overflow.
+pub(crate) fn sys_brk(pid: process::ProcessId, addr: u64) -> u64 {
+    let page = crate::mm::PAGE_SIZE;
+    let Some(mut mem) = process::linux_mem(pid) else {
+        return 0;
+    };
+    // Query, or an out-of-range request → no change.
+    if addr < LINUX_BRK_BASE || addr > LINUX_BRK_BASE + MAX_ANON_PAGES * page {
+        return mem.brk;
     }
-    // Shrink is accepted without unmapping (simplicity; pages are reused).
-    process::set_brk(pid, addr);
+    if addr < mem.brk {
+        zero_user_range(pid, addr, mem.brk);
+    }
+    let new_top = (addr + page - 1) & !(page - 1);
+    if new_top > mem.brk_top {
+        let pages = (new_top - mem.brk_top) / page;
+        let flags =
+            PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+        if mem.anon_pages + pages > MAX_ANON_PAGES
+            || !map_anon_pages(pid, mem.brk_top, pages, flags)
+        {
+            return mem.brk; // over the limit or out of memory: the break does not move
+        }
+        mem.brk_top = new_top;
+        mem.anon_pages += pages;
+    }
+    mem.brk = addr;
+    process::set_linux_mem(pid, mem);
     addr
 }
 
 /// `mmap(_, len, _, flags, _, _)` — anonymous private mappings only (5.1). Uses a
 /// per-process upward bump allocator; ignores the hint address.
-fn sys_mmap(pid: process::ProcessId, len: u64, flags: u64, _fd: u64) -> u64 {
+///
+/// `-ENOMEM` for a length that overflows, that would take the process past
+/// [`MAX_ANON_PAGES`], or that the machine has no memory for.
+pub(crate) fn sys_mmap(pid: process::ProcessId, len: u64, flags: u64, _fd: u64) -> u64 {
     if flags & MAP_ANONYMOUS == 0 {
         // File-backed mmap is 5.3.
         return err(ENOSYS);
@@ -309,19 +408,21 @@ fn sys_mmap(pid: process::ProcessId, len: u64, flags: u64, _fd: u64) -> u64 {
     if len == 0 {
         return err(EINVAL);
     }
-    let page = crate::mm::PAGE_SIZE;
-    let pages = ((len + page - 1) / page) as usize;
-
-    let mut next = process::get_mmap_next(pid);
-    if next == 0 {
-        next = LINUX_MMAP_BASE;
-    }
-    let base = next;
+    let Some(mut mem) = process::linux_mem(pid) else {
+        return err(ENOMEM);
+    };
+    let pages = match pages_for(len) {
+        Some(p) if p <= MAX_ANON_PAGES - mem.anon_pages => p,
+        _ => return err(ENOMEM),
+    };
+    let base = mem.mmap_next;
     let pflags = PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
     if !map_anon_pages(pid, base, pages, pflags) {
         return err(ENOMEM);
     }
-    process::set_mmap_next(pid, base + pages as u64 * page);
+    mem.mmap_next = base + pages * crate::mm::PAGE_SIZE;
+    mem.anon_pages += pages;
+    process::set_linux_mem(pid, mem);
     base
 }
 
