@@ -255,9 +255,9 @@ fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> u64 {
 /// Without a limit, one container could take every frame in the machine. `munmap` and a
 /// shrinking `brk` do not give pages back (see [`sys_brk`]), so this bounds what a process
 /// has ever asked for, not what it is using now.
-const MAX_ANON_PAGES: u64 = 64 * 1024 * 1024 / crate::mm::PAGE_SIZE;
+pub(crate) const MAX_ANON_PAGES: u64 = 64 * 1024 * 1024 / crate::mm::PAGE_SIZE;
 
-/// Frames that `brk` and `mmap` leave free for the kernel: 4 MiB.
+/// Frames that `brk`, `mmap` and the ELF loader leave free for the kernel: 4 MiB.
 ///
 /// The kernel does not survive running out: `ensure_table`, for one, panics. The per-process
 /// limit cannot prevent that by itself, because several containers can each stay inside it.
@@ -281,6 +281,17 @@ fn reserve_frames() -> usize {
     ANON_RESERVE_FRAMES
 }
 
+/// Allocate a frame on behalf of a user process, unless that would dip into the frames kept
+/// for the kernel ([`ANON_RESERVE_FRAMES`]).
+///
+/// Call it once per page, not once up front: page tables come out of the same pool.
+pub(crate) fn frame_above_reserve() -> Option<crate::mm::addr::PhysAddr> {
+    if crate::mm::frame::free_frame_count() <= reserve_frames() {
+        return None;
+    }
+    crate::mm::frame::allocate_frame()
+}
+
 /// Round a byte count up to whole pages. `None` if that overflows.
 fn pages_for(len: u64) -> Option<u64> {
     Some(len.checked_add(crate::mm::PAGE_SIZE - 1)? / crate::mm::PAGE_SIZE)
@@ -295,13 +306,7 @@ fn pages_for(len: u64) -> Option<u64> {
 fn map_anon_pages(pid: process::ProcessId, vaddr: u64, pages: u64, flags: PageFlags) -> bool {
     let page = crate::mm::PAGE_SIZE;
     for i in 0..pages {
-        // Checked for every page, not once up front: page tables come out of the same pool.
-        let phys = if crate::mm::frame::free_frame_count() > reserve_frames() {
-            crate::mm::frame::allocate_frame()
-        } else {
-            None
-        };
-        let Some(phys) = phys else {
+        let Some(phys) = frame_above_reserve() else {
             unmap_anon_pages(pid, vaddr, i);
             return false;
         };

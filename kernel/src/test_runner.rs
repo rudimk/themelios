@@ -179,6 +179,10 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_terminate_kills_a_running_container", func: test_terminate_kills_a_running_container },
     TestCase { name: "test_first_thread_exit_is_not_the_process", func: test_first_thread_exit_is_not_the_process },
     TestCase { name: "test_doomed_task_never_runs", func: test_doomed_task_never_runs },
+    TestCase { name: "test_readonly_mount_opens_readonly_files", func: test_readonly_mount_opens_readonly_files },
+    TestCase { name: "test_malformed_elf_is_refused", func: test_malformed_elf_is_refused },
+    TestCase { name: "test_oversized_args_are_refused", func: test_oversized_args_are_refused },
+    TestCase { name: "test_failed_load_leaves_no_process", func: test_failed_load_leaves_no_process },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -304,7 +308,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 73;
+const SUITE_SIZE: usize = 77;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -4521,6 +4525,24 @@ fn bring_up_ext2_mount(block_name: &'static str, ep_name: &'static str) -> Resul
     Ok(crate::fs::register_mount(fs_ep, client))
 }
 
+/// An ext2 mount for tests that do not need one of their own. Brought up by whichever of them
+/// runs first.
+///
+/// Block servers never exit and the kernel has slots for 16, which the suite would otherwise
+/// go past. The tests that share this must not depend on what another one left on the disk.
+fn shared_ext2_mount() -> Result<u64, &'static str> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static MOUNT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    let existing = MOUNT.load(Ordering::SeqCst);
+    if existing != u64::MAX {
+        return Ok(existing);
+    }
+    let mount = bring_up_ext2_mount("ext2-disk-shared", "ext2-shared")?;
+    MOUNT.store(mount, Ordering::SeqCst);
+    Ok(mount)
+}
+
 /// Test the Phase 5.5 container runtime end to end: synthesize an image whose
 /// entrypoint `/init` is a real Linux ELF, assemble its rootfs on an ext2 mount,
 /// launch it as a capability-isolated Linux container, and verify it ran and
@@ -6459,7 +6481,7 @@ fn test_start_keeps_an_early_exit() -> Result<(), &'static str> {
 
     const ID: &str = "early-exit";
 
-    let mount = bring_up_ext2_mount("ext2-disk-earlyexit", "ext2-earlyexit")?;
+    let mount = shared_ext2_mount()?;
     let pid = container::create(&exit_mode_bundle(), mount).map_err(|_| "container::create failed")?;
     registry::insert_test_meta_for(ID, ID, "fault-smoke", ContainerState::Created, pid);
 
@@ -7266,6 +7288,282 @@ fn test_doomed_task_never_runs() -> Result<(), &'static str> {
         || sched::is_queued(tasks[0])
     {
         return Err("the process or its task outlived destroy_process");
+    }
+    Ok(())
+}
+
+/// A file opened through a read-only `Filesystem` capability cannot be written.
+///
+/// `vfs_open` used to give every descriptor `READ | WRITE`, whatever the mount capability
+/// allowed, so read-only access to a mount was no restriction at all.
+///
+/// The same write is then made through a read-write capability and must succeed. Without
+/// that, a filesystem that refuses every write would pass this test too. It writes back the
+/// bytes that are already there, so the file is unchanged.
+fn test_readonly_mount_opens_readonly_files() -> Result<(), &'static str> {
+    use crate::cap::{CapHandle, CapRights, CapType, Capability};
+    use crate::fs::{self, FsError};
+    use crate::process;
+
+    const PATH: &[u8] = b"/hello.txt";
+
+    let mount_id = shared_ext2_mount()?;
+    let (pid, _) = process::create_process("readonly-mount", None);
+
+    let result = (|| {
+        let open_with = |rights: CapRights| -> Result<CapHandle, &'static str> {
+            let mount = process::with_cspace_mut(pid, |cspace| {
+                cspace.insert(Capability {
+                    cap_type: CapType::Filesystem { mount_id },
+                    rights,
+                    parent: None,
+                })
+            })
+            .ok_or("no cspace")?
+            .map_err(|_| "could not grant the mount")?;
+            fs::vfs_open(pid, mount, PATH)
+                .map(CapHandle::from_raw)
+                .map_err(|_| "could not open the file")
+        };
+
+        let read_only = open_with(CapRights::READ)?;
+        let mut before = [0u8; 8];
+        if fs::vfs_read(pid, read_only, 0, &mut before) != Ok(before.len()) {
+            return Err("a file from a read-only mount could not be read");
+        }
+        match fs::vfs_write(pid, read_only, 0, &before) {
+            Err(FsError::PermissionDenied) => {}
+            Ok(_) => return Err("a file from a read-only mount was written"),
+            Err(_) => return Err("the write was refused, but not for lack of permission"),
+        }
+
+        let read_write = open_with(CapRights::READ | CapRights::WRITE)?;
+        if fs::vfs_write(pid, read_write, 0, &before) != Ok(before.len()) {
+            return Err("a file from a read-write mount could not be written");
+        }
+        Ok(())
+    })();
+
+    process::destroy_process(pid);
+    result
+}
+
+/// An ELF whose headers ask for something impossible is refused, before any of it is mapped.
+///
+/// The image comes from a container image, so its author controls every field. Before the
+/// loader checked them, most of these ended the run instead of failing it: an address in the
+/// kernel's half or on top of the stack panicked in `map_page`, and a size that overflowed
+/// panicked in the loader. A 1 TiB segment kept the kernel busy for minutes, and an unused
+/// kernel address was accepted.
+///
+/// Each case changes `elf-smoke` in one place and names the error it must get, so that a
+/// case cannot pass because of some other check. The frame count shows that nothing was
+/// mapped, and the unmodified image is loaded last to show that the starting point is valid.
+///
+/// Interrupts are masked while frames are counted, so nothing else can move the count.
+fn test_malformed_elf_is_refused() -> Result<(), &'static str> {
+    use crate::linux::elf::{self, ElfError, SliceSource};
+    use crate::mm::frame::free_frame_count;
+    use crate::process::{self, embedded};
+    use alloc::vec::Vec;
+
+    // Offsets in the ELF header, and in a program header.
+    const E_ENTRY: usize = 24;
+    const E_PHOFF: usize = 32;
+    const E_PHNUM: usize = 56;
+    const PH_LEN: usize = 56;
+    const P_FLAGS: usize = 4;
+    const P_OFFSET: usize = 8;
+    const P_VADDR: usize = 16;
+    const P_FILESZ: usize = 32;
+    const P_MEMSZ: usize = 40;
+
+    let good = embedded::ELF_SMOKE;
+    let word = |at: usize| u64::from_le_bytes(good[at..at + 8].try_into().unwrap());
+
+    let table = word(E_PHOFF) as usize;
+    let count = u16::from_le_bytes([good[E_PHNUM], good[E_PHNUM + 1]]) as usize;
+    let loads: Vec<usize> = (0..count)
+        .map(|i| table + i * PH_LEN)
+        .filter(|&at| good[at..at + 4] == [1, 0, 0, 0])
+        .collect();
+    if loads.len() < 2 {
+        return Err("elf-smoke has fewer than two segments, so none can overlap");
+    }
+    let (first, second) = (loads[0], loads[1]);
+    // A segment that is not executable, so that pointing the entry at it is wrong.
+    let data = *loads
+        .iter()
+        .find(|&&at| good[at + P_FLAGS] & 1 == 0)
+        .ok_or("elf-smoke has no segment that is not executable")?;
+
+    let cases: &[(&str, usize, u64, ElfError)] = &[
+        ("vaddr in the kernel image", first + P_VADDR, 0xffff_ffff_8000_0000, ElfError::BadAddress),
+        ("vaddr at an unused kernel address", first + P_VADDR, 0xffff_f000_0000_0000, ElfError::BadAddress),
+        ("vaddr that is not canonical", first + P_VADDR, 0x0000_9000_0000_0000, ElfError::BadAddress),
+        ("vaddr on the stack", first + P_VADDR, 0x0000_7fff_ffef_f000, ElfError::BadAddress),
+        ("vaddr in the brk heap", first + P_VADDR, process::LINUX_BRK_BASE, ElfError::BadAddress),
+        ("vaddr in the mmap region", first + P_VADDR, process::LINUX_MMAP_BASE, ElfError::BadAddress),
+        ("vaddr on page zero", first + P_VADDR, 0, ElfError::BadAddress),
+        ("vaddr of the next segment", first + P_VADDR, word(second + P_VADDR), ElfError::Overlap),
+        ("memsz that overflows", first + P_MEMSZ, u64::MAX, ElfError::BadAddress),
+        ("memsz of 1 TiB", first + P_MEMSZ, 1 << 40, ElfError::BadAddress),
+        ("filesz above memsz", first + P_FILESZ, word(first + P_MEMSZ) + 1, ElfError::BadSegmentSize),
+        ("offset that overflows", first + P_OFFSET, u64::MAX, ElfError::TooSmall),
+        ("offset past the end", first + P_OFFSET, good.len() as u64, ElfError::TooSmall),
+        ("program headers past the end", E_PHOFF, u64::MAX, ElfError::TooSmall),
+        ("entry that is not canonical", E_ENTRY, 0x0000_9000_0000_0000, ElfError::BadEntry),
+        ("entry in a data segment", E_ENTRY, word(data + P_VADDR), ElfError::BadEntry),
+    ];
+
+    let (pid, _) = process::create_process("malformed-elf", None);
+    crate::arch::irq::disable();
+    let result = (|| {
+        let load = |edits: &[(usize, u64)]| {
+            let mut image = good.to_vec();
+            for &(at, value) in edits {
+                image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            let before = free_frame_count();
+            let result = elf::load_into(pid, &SliceSource(&image)).map(|_| ());
+            (result, before - free_frame_count())
+        };
+        let refused = |what: &str, got: (Result<(), ElfError>, usize), want: ElfError| {
+            if got == (Err(want), 0) {
+                return Ok(());
+            }
+            println!("[test] {}: got {:?}, wanted {:?} and no frames taken", what, got, want);
+            Err("a malformed ELF was not refused cleanly")
+        };
+
+        for &(what, at, value, want) in cases {
+            refused(what, load(&[(at, value)]), want)?;
+        }
+
+        // Large enough to be over the limit, while staying inside the permitted addresses and
+        // clear of the other segments.
+        let huge = [(first + P_VADDR, 0x1000_0000), (first + P_MEMSZ, 65 << 20)];
+        refused("65 MiB segment", load(&huge), ElfError::TooLarge)?;
+
+        // This one starts near the end of a page, so its first page can be read and its last
+        // cannot. No frames taken means that the size of the file was checked up front, and not
+        // only when a read failed.
+        let past_end = good.len() as u64 + 1;
+        let truncated =
+            [(first + P_VADDR, 0x1000_0f00), (first + P_OFFSET, 0), (first + P_FILESZ, past_end), (first + P_MEMSZ, past_end)];
+        refused("filesz past the end", load(&truncated), ElfError::TooSmall)?;
+
+        // 32 MiB is within the limit, and memory runs out on the way. The pages mapped before
+        // that belong to the process, and go when it does.
+        use crate::linux::syscall::TEST_RESERVE_FRAMES;
+        use core::sync::atomic::Ordering;
+        let big = [(first + P_VADDR, 0x1000_0000), (first + P_MEMSZ, 32 << 20)];
+        TEST_RESERVE_FRAMES.store(free_frame_count() - 64, Ordering::SeqCst);
+        let (result, taken) = load(&big);
+        TEST_RESERVE_FRAMES.store(0, Ordering::SeqCst);
+        if result != Err(ElfError::OutOfFrames) || taken > 72 {
+            println!("[test] out of memory: got {:?} after {} frames", result, taken);
+            return Err("loading an ELF used memory kept for the kernel");
+        }
+        Ok(())
+    })();
+    crate::arch::irq::enable();
+    process::destroy_process(pid);
+    result?;
+
+    let (pid, _) = process::create_process("wellformed-elf", None);
+    let loaded = elf::load_into(pid, &SliceSource(good)).is_ok();
+    process::destroy_process(pid);
+    if !loaded {
+        return Err("the unmodified image was refused (every case above is vacuous)");
+    }
+    Ok(())
+}
+
+/// Arguments or environment too large for the initial stack page are refused.
+///
+/// Both come from the image's config, so they can be any length. The kernel writes them
+/// downwards from the top of one page, and used to carry on past the bottom of it, which
+/// panicked on the subtraction.
+///
+/// The longest argument that fits is tried as well, and must leave the stack pointer exactly
+/// at the bottom of the page. That pins the limit from both sides: one that is too generous
+/// writes outside the page, and one that is too strict refuses images that would have worked.
+fn test_oversized_args_are_refused() -> Result<(), &'static str> {
+    use crate::linux::elf::{build_initial_stack, ElfError, LoadedImage};
+    use crate::process;
+
+    // The page holds the string and its NUL, 16 random bytes, and 20 words of vector: argc,
+    // one argument, two NULLs, and eight auxv pairs.
+    const LONGEST: usize = 4096 - 20 * 8 - 16 - 1;
+
+    let image = LoadedImage { entry: 0, phdr_vaddr: 0, phentsize: 0, phnum: 0 };
+    let text = "x".repeat(2 * 4096);
+    let build = |args: &[&str], envs: &[&str]| {
+        let (pid, _) = process::create_process("oversized-args", None);
+        let result = build_initial_stack(pid, &image, args, envs);
+        process::destroy_process(pid);
+        result
+    };
+
+    match build(&[&text[..LONGEST]], &[]) {
+        Ok(sp) if sp % 4096 == 0 => {}
+        Ok(_) => return Err("the longest argument did not fill the page (LONGEST is wrong)"),
+        Err(_) => return Err("an argument that fits in the page was refused"),
+    }
+    let many = [""; 600];
+    let too_large: &[(&[&str], &[&str])] = &[
+        (&[&text[..LONGEST + 1]], &[]),
+        (&[&text], &[]),
+        (&["init"], &[&text]),
+        // Short strings, whose pointers alone are more than a page.
+        (&many, &[]),
+    ];
+    for (args, envs) in too_large {
+        if build(args, envs) != Err(ElfError::ArgsTooLarge) {
+            return Err("arguments larger than the stack page were not refused");
+        }
+    }
+    Ok(())
+}
+
+/// An image that cannot be loaded leaves no process behind.
+///
+/// The process is created before the image is checked, and its pid is returned only on
+/// success. So when a load failed, the process and every page mapped for it stayed for good.
+///
+/// The image's program is valid and its arguments are too long, which is the last thing that
+/// can go wrong: by then the whole program has been mapped.
+fn test_failed_load_leaves_no_process() -> Result<(), &'static str> {
+    use crate::container::{self, RunError};
+    use crate::linux::{self, elf::{ElfError, SliceSource}};
+    use crate::process::{self, embedded};
+
+    let long = "x".repeat(5000);
+    let mount = shared_ext2_mount()?;
+    let before = process::process_count();
+
+    let config = alloc::format!(r#"{{"config":{{"Entrypoint":["/init"],"Cmd":["{}"]}}}}"#, long);
+    let layer = make_tar(&[("init", embedded::ELF_SMOKE, b'0')]);
+    let manifest = br#"[{"Config":"config.json","Layers":["layer.tar"]}]"#;
+    let bundle = make_tar(&[
+        ("manifest.json", manifest, b'0'),
+        ("config.json", config.as_bytes(), b'0'),
+        ("layer.tar", &layer, b'0'),
+    ]);
+    match container::create(&bundle, mount) {
+        Err(RunError::Load(ElfError::ArgsTooLarge)) => {}
+        _ => return Err("the image was not refused for its arguments (test is vacuous)"),
+    }
+    if process::process_count() != before {
+        return Err("a container that could not be created left its process behind");
+    }
+
+    if linux::exec_elf("failed-load", &SliceSource(embedded::ELF_SMOKE), &[&long], &[]).is_ok() {
+        return Err("exec_elf accepted arguments that do not fit");
+    }
+    if process::process_count() != before {
+        return Err("exec_elf failed and left its process behind");
     }
     Ok(())
 }

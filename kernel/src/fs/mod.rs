@@ -155,10 +155,19 @@ fn lookup_mount(mount_id: u64) -> Option<Mount> {
 /// Resolve `handle` in `pid`'s capability space to a `Filesystem` mount id,
 /// requiring `need` rights. Returns `PermissionDenied` if the handle is missing,
 /// the wrong type, or lacks the rights.
-fn resolve_filesystem(pid: ProcessId, handle: CapHandle, need: CapRights) -> Result<u64, FsError> {
+///
+/// Also returns every right the capability holds, because a caller that derives another
+/// capability from this one must not give it more than that.
+fn resolve_filesystem(
+    pid: ProcessId,
+    handle: CapHandle,
+    need: CapRights,
+) -> Result<(u64, CapRights), FsError> {
     process::with_cspace_mut(pid, |cspace| match cspace.lookup(handle) {
         Ok(cap) => match cap.cap_type {
-            CapType::Filesystem { mount_id } if cap.rights.contains(need) => Ok(mount_id),
+            CapType::Filesystem { mount_id } if cap.rights.contains(need) => {
+                Ok((mount_id, cap.rights))
+            }
             _ => Err(FsError::PermissionDenied),
         },
         Err(_) => Err(FsError::PermissionDenied),
@@ -193,8 +202,11 @@ fn fs_call(endpoint: u64, words: [u64; 4]) -> (Result<(), FsError>, u64) {
 
 /// Open `path` under the filesystem named by `fs_handle`, returning a new
 /// `FileDescriptor` capability handle in `pid`'s capability space.
+///
+/// The descriptor can be read, and can be written only if `fs_handle` can. A process that was
+/// given a mount read-only gets read-only files from it.
 pub fn vfs_open(pid: ProcessId, fs_handle: CapHandle, path: &[u8]) -> Result<u32, FsError> {
-    let mount_id = resolve_filesystem(pid, fs_handle, CapRights::READ)?;
+    let (mount_id, fs_rights) = resolve_filesystem(pid, fs_handle, CapRights::READ)?;
     let m = lookup_mount(mount_id).ok_or(FsError::ServerUnavailable)?;
 
     // Hand the path to the server through the shared region.
@@ -210,7 +222,7 @@ pub fn vfs_open(pid: ProcessId, fs_handle: CapHandle, path: &[u8]) -> Result<u32
     process::with_cspace_mut(pid, |cspace| {
         cspace.insert(Capability {
             cap_type: CapType::FileDescriptor { fd, mount_id },
-            rights: CapRights::READ | CapRights::WRITE,
+            rights: fs_rights.intersect(CapRights::READ | CapRights::WRITE),
             parent: Some(fs_handle),
         })
     })
@@ -258,7 +270,7 @@ pub fn vfs_close(pid: ProcessId, fd_handle: CapHandle) -> Result<(), FsError> {
 
 /// Stat `path` under `fs_handle`, returning (size, is_dir).
 pub fn vfs_stat(pid: ProcessId, fs_handle: CapHandle, path: &[u8]) -> Result<(u64, bool), FsError> {
-    let mount_id = resolve_filesystem(pid, fs_handle, CapRights::READ)?;
+    let (mount_id, _) = resolve_filesystem(pid, fs_handle, CapRights::READ)?;
     let m = lookup_mount(mount_id).ok_or(FsError::ServerUnavailable)?;
     let buf = unsafe { m.client_region.as_slice_mut() };
     let n = path.len().min(buf.len());

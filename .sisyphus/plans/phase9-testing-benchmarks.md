@@ -790,9 +790,19 @@ corrections are: a reader should be able to see which claims survived contact wi
   panics the kernel in `map_page`. One whose address is unmapped would presumably get user
   pages inside the kernel half, which is worse; that part is read from the code, not tried.
   A `p_memsz` of `u64::MAX` panics too, at `elf.rs:255`, with `attempt to add with overflow`.
+  **Fixed in its own PR before 9.6**, and it was wider than this. A segment on top of the stack,
+  and arguments or environment longer than one page, each panicked the kernel too. A 1 TiB
+  `p_memsz` was still loading after 100 seconds, and a segment at an unused or non-canonical
+  address loaded with no error at all. Every segment and the entry point are now checked before
+  anything is mapped: `test_malformed_elf_is_refused`, `test_oversized_args_are_refused`. A
+  failed load also left its process and pages behind for good, which is fixed with them
+  (`test_failed_load_leaves_no_process`). The files it wrote to the mount are still left behind.
 - **D19 (9.5).** Found while reading, not fixed: `fs::vfs_open` gives every descriptor it mints
   `READ | WRITE`, whatever the `Filesystem` capability it came from allows. So a process that
   was granted a mount read-only can open a file and write to it. Read from the code, not tried.
+  **Confirmed and fixed in the same PR as D18**: a descriptor now gets no right its mount
+  capability lacks (`test_readonly_mount_opens_readonly_files`). Nothing grants a mount read-only
+  yet, so no process could have used this.
 - **D20 (9.5).** **`Endpoint` capabilities are not enforced**, which was known and is now recorded
   by the suite: `calls_accepting` in `test_runner.rs` lists none for them. The native IPC calls
   take a raw endpoint id, so any native process can send to, or receive from, any endpoint.

@@ -15,13 +15,21 @@
 //! - Segments are mapped **W^X**: writable iff `PF_W`, executable iff `PF_X`
 //!   (`NO_EXECUTE` otherwise). A flat binary could not enforce this; an ELF can.
 //!
+//! ## The image is untrusted
+//!
+//! It comes from a container image, so every number in it is whatever its author chose. The
+//! whole program-header table is checked ([`check_segments`]) before a single page is mapped.
+//! That order matters because `map_page` panics on an address that is already mapped, and on
+//! x86_64 a user process's page tables also hold the kernel's half.
+//!
 //! The Linux *syscall* personality is 5.1 — 5.0 proves the loader with a program
 //! that speaks the native ThemeliOS ABI, so loader bugs are isolated from
 //! Linux-ABI bugs.
 
-use crate::mm::addr::VirtAddr;
+use super::syscall::{frame_above_reserve, MAX_ANON_PAGES};
+use crate::mm::addr::{PhysAddr, VirtAddr};
 use crate::mm::page_table::PageFlags;
-use crate::process::{self, ProcessId};
+use crate::process::{self, ProcessId, LINUX_MMAP_BASE};
 use alloc::vec::Vec;
 
 extern crate alloc;
@@ -83,6 +91,26 @@ const ELF_STACK_TOP: u64 = 0x0000_7FFF_FFF0_0000;
 /// in the top page; the rest is runtime stack.
 const ELF_STACK_PAGES: usize = 32;
 
+/// How many auxv entries [`build_initial_stack`] writes, not counting the final `AT_NULL`.
+const AUXV_ENTRIES: usize = 7;
+/// How many bytes `AT_RANDOM` points at.
+const RANDOM_BYTES: usize = 16;
+
+/// Lowest address a segment may use: 64 KiB, the limit Linux applies by default. It keeps the
+/// page at address 0 unmapped, so that following a null pointer is a fault.
+const IMAGE_MIN: u64 = 0x1_0000;
+/// Every segment must end at or below this address: 4 GiB, where `mmap` memory begins.
+///
+/// One bound does several jobs. The `mmap` region, the `brk` heap, the stack and the kernel's
+/// half all lie above it, so an image that fits below it cannot collide with any of them.
+/// Programs linked at a fixed address load at 2 MiB or 4 MiB, so this refuses nothing real.
+const IMAGE_MAX: u64 = LINUX_MMAP_BASE;
+const _: () = assert!(ELF_STACK_TOP - ELF_STACK_PAGES as u64 * crate::mm::PAGE_SIZE >= IMAGE_MAX);
+const _: () = assert!(process::LINUX_BRK_BASE >= IMAGE_MAX);
+/// Most pages all the segments of one image may take together: 64 MiB, the same limit as a
+/// process's `brk` and `mmap` memory, and counted separately from it.
+const MAX_IMAGE_PAGES: u64 = MAX_ANON_PAGES;
+
 /// Errors from parsing or loading an ELF image. Returned rather than panicking so
 /// a malformed image is a clean failure, never a kernel fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +132,18 @@ pub enum ElfError {
     BadProgramHeaders,
     /// No `PT_LOAD` segment — nothing to run.
     NoLoadable,
+    /// A segment lies outside [`IMAGE_MIN`]..[`IMAGE_MAX`], or its end overflows.
+    BadAddress,
+    /// A segment has more bytes in the file than it has in memory.
+    BadSegmentSize,
+    /// Two segments share a page. They could need different permissions, and a page has one set.
+    Overlap,
+    /// The segments need more than [`MAX_IMAGE_PAGES`] pages.
+    TooLarge,
+    /// The entry point is not inside an executable segment.
+    BadEntry,
+    /// The arguments and environment do not fit in the top page of the stack.
+    ArgsTooLarge,
     /// Ran out of physical frames while mapping.
     OutOfFrames,
     /// The target process has no address space.
@@ -152,6 +192,8 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
 }
 
 /// One parsed `PT_LOAD` program header (the fields the loader needs).
+///
+/// Straight from the file, so no arithmetic on these may be done before [`check_segments`].
 struct LoadSegment {
     flags: u32,
     offset: u64,
@@ -207,7 +249,6 @@ pub fn load_into(pid: ProcessId, src: &dyn ByteSource) -> Result<LoadedImage, El
 
     // --- Read the program headers and collect the loadable segments ---
     let mut segments: Vec<LoadSegment> = Vec::new();
-    let mut phdr_vaddr = 0u64;
     for i in 0..e_phnum {
         let mut ph = [0u8; PHDR_LEN];
         src.read_at(e_phoff as usize + i * PHDR_LEN, &mut ph)?;
@@ -222,17 +263,22 @@ pub fn load_into(pid: ProcessId, src: &dyn ByteSource) -> Result<LoadedImage, El
             filesz: rd_u64(&ph, 32),
             memsz: rd_u64(&ph, 40),
         };
-        // The program-header table lives inside whichever PT_LOAD covers e_phoff
-        // (normally the first, which maps file offset 0). Record its vaddr so we
-        // can hand the runtime a valid AT_PHDR.
-        if e_phoff >= seg.offset && e_phoff < seg.offset + seg.filesz {
-            phdr_vaddr = seg.vaddr + (e_phoff - seg.offset);
+        // An empty segment maps nothing, so there is nothing to check or to load.
+        if seg.memsz != 0 || seg.filesz != 0 {
+            segments.push(seg);
         }
-        segments.push(seg);
     }
     if segments.is_empty() {
         return Err(ElfError::NoLoadable);
     }
+    check_segments(&segments, src.len() as u64, e_entry)?;
+
+    // The program-header table lives inside whichever PT_LOAD covers e_phoff (normally the
+    // first, which maps file offset 0). Its address goes to the runtime as AT_PHDR.
+    let phdr_vaddr = segments
+        .iter()
+        .find(|s| e_phoff >= s.offset && e_phoff < s.offset + s.filesz)
+        .map_or(0, |s| s.vaddr + (e_phoff - s.offset));
 
     for seg in &segments {
         map_segment(pid, src, seg)?;
@@ -246,16 +292,89 @@ pub fn load_into(pid: ProcessId, src: &dyn ByteSource) -> Result<LoadedImage, El
     })
 }
 
+/// The pages `seg` covers, as `[first, last)` page-aligned addresses.
+///
+/// `None` if the segment is not wholly inside the range an image may use. Checked against
+/// that range before rounding up, so the rounding cannot overflow.
+fn page_span(seg: &LoadSegment) -> Option<(u64, u64)> {
+    let page = crate::mm::PAGE_SIZE;
+    let end = seg.vaddr.checked_add(seg.memsz)?;
+    if seg.vaddr < IMAGE_MIN || end > IMAGE_MAX {
+        return None;
+    }
+    Some((seg.vaddr & !(page - 1), (end + page - 1) & !(page - 1)))
+}
+
+/// Decide whether an image's segments can be mapped, before any of them is.
+///
+/// Everything the loader computes from a [`LoadSegment`] afterwards relies on this: that
+/// `vaddr + memsz` and `offset + filesz` do not overflow, that no page is mapped twice, and
+/// that the total is bounded.
+fn check_segments(segments: &[LoadSegment], file_len: u64, entry: u64) -> Result<(), ElfError> {
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(segments.len());
+    let mut pages = 0u64;
+    for seg in segments {
+        if seg.filesz > seg.memsz {
+            return Err(ElfError::BadSegmentSize);
+        }
+        match seg.offset.checked_add(seg.filesz) {
+            Some(end) if end <= file_len => {}
+            _ => return Err(ElfError::TooSmall),
+        }
+        let (first, last) = page_span(seg).ok_or(ElfError::BadAddress)?;
+        // Every pair, rather than neighbours: nothing makes an image list its segments in
+        // order. There are at most 64.
+        if spans.iter().any(|&(lo, hi)| first < hi && lo < last) {
+            return Err(ElfError::Overlap);
+        }
+        spans.push((first, last));
+        // At most 64 segments of 4 GiB, so this cannot overflow.
+        pages += (last - first) / crate::mm::PAGE_SIZE;
+    }
+    if pages > MAX_IMAGE_PAGES {
+        return Err(ElfError::TooLarge);
+    }
+    // On x86_64, `iretq` to a non-canonical address faults in the kernel, not in the program.
+    let runs = |s: &LoadSegment| s.flags & PF_X != 0 && entry >= s.vaddr && entry < s.vaddr + s.memsz;
+    if !segments.iter().any(runs) {
+        return Err(ElfError::BadEntry);
+    }
+    Ok(())
+}
+
+/// Allocate a zeroed frame for a page of `pid`, let `fill` write to it, and map it at `v`.
+///
+/// Leaves the kernel's reserve of free frames alone. A frame that does not end up mapped is
+/// given back, since nothing else would ever free it.
+fn map_new_page(
+    pid: ProcessId,
+    v: u64,
+    flags: PageFlags,
+    fill: impl FnOnce(PhysAddr) -> Result<(), ElfError>,
+) -> Result<PhysAddr, ElfError> {
+    let phys = frame_above_reserve().ok_or(ElfError::OutOfFrames)?;
+    // SAFETY: freshly allocated, HHDM-mapped, exclusively owned frame.
+    unsafe {
+        core::ptr::write_bytes(phys.to_virt().as_mut_ptr::<u8>(), 0, crate::mm::PAGE_SIZE as usize);
+    }
+    let mapped = fill(phys).and_then(|()| {
+        process::with_address_space(pid, |a| a.map_page(VirtAddr::new(v), phys, flags))
+            .ok_or(ElfError::NoAddressSpace)
+    });
+    if let Err(e) = mapped {
+        crate::mm::frame::deallocate_frame(phys);
+        return Err(e);
+    }
+    Ok(phys)
+}
+
 /// Map one `PT_LOAD` segment: allocate a frame per page it spans, zero it (so the
 /// `.bss` tail past `p_filesz` starts zeroed), copy the file bytes that fall in
 /// the page, and map it with W^X permissions derived from `p_flags`.
 fn map_segment(pid: ProcessId, src: &dyn ByteSource, seg: &LoadSegment) -> Result<(), ElfError> {
     let page = crate::mm::PAGE_SIZE;
     let vstart = seg.vaddr;
-    let vend = seg.vaddr + seg.memsz;
-    // Page-aligned span [first_page, last_page) covering the whole segment.
-    let first_page = vstart & !(page - 1);
-    let last_page = (vend + page - 1) & !(page - 1);
+    let (first_page, last_page) = page_span(seg).ok_or(ElfError::BadAddress)?;
 
     // W^X permissions: writable iff PF_W, executable iff PF_X.
     let mut flags = PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER;
@@ -268,37 +387,26 @@ fn map_segment(pid: ProcessId, src: &dyn ByteSource, seg: &LoadSegment) -> Resul
 
     let mut v = first_page;
     while v < last_page {
-        let phys = crate::mm::frame::allocate_frame().ok_or(ElfError::OutOfFrames)?;
-        // Zero the whole frame first (covers the .bss portion of this page).
-        // SAFETY: freshly allocated, HHDM-mapped, exclusively owned frame.
-        unsafe {
-            core::ptr::write_bytes(phys.to_virt().as_mut_ptr::<u8>(), 0, page as usize);
-        }
-
-        // Copy the file-backed bytes that intersect this page, if any.
-        let page_lo = v;
-        let page_hi = v + page;
-        let file_hi = vstart + seg.filesz;
-        let copy_lo = page_lo.max(vstart);
-        let copy_hi = page_hi.min(file_hi);
-        if copy_hi > copy_lo {
+        map_new_page(pid, v, flags, |phys| {
+            // Copy the file-backed bytes that intersect this page, if any. The rest of the
+            // page stays zero, which is what makes `.bss` start zeroed.
+            let page_lo = v;
+            let page_hi = v + page;
+            let file_hi = vstart + seg.filesz;
+            let copy_lo = page_lo.max(vstart);
+            let copy_hi = page_hi.min(file_hi);
+            if copy_hi <= copy_lo {
+                return Ok(());
+            }
             let dst_off = (copy_lo - page_lo) as usize;
             let src_off = (seg.offset + (copy_lo - vstart)) as usize;
             let n = (copy_hi - copy_lo) as usize;
             // SAFETY: dst_off + n <= page; the frame is HHDM-mapped and ours.
             let dst = unsafe {
-                core::slice::from_raw_parts_mut(
-                    phys.to_virt().as_mut_ptr::<u8>().add(dst_off),
-                    n,
-                )
+                core::slice::from_raw_parts_mut(phys.to_virt().as_mut_ptr::<u8>().add(dst_off), n)
             };
-            src.read_at(src_off, dst)?;
-        }
-
-        process::with_address_space(pid, |a| {
-            a.map_page(VirtAddr::new(v), phys, flags);
-        })
-        .ok_or(ElfError::NoAddressSpace)?;
+            src.read_at(src_off, dst)
+        })?;
 
         v += page;
     }
@@ -317,8 +425,11 @@ fn map_segment(pid: ProcessId, src: &dyn ByteSource, seg: &LoadSegment) -> Resul
 ///       (alignment padding)
 ///       argv/envp string data, AT_RANDOM bytes   (near the top of the stack)
 /// ```
-/// Everything fits comfortably in the top stack page, which we write through the
-/// frame's HHDM alias (the process's own address space isn't active here).
+/// All of it goes in the top stack page, which we write through the frame's HHDM alias (the
+/// process's own address space isn't active here). The strings come from the image's config,
+/// so they can be any length: more than fits is [`ElfError::ArgsTooLarge`]. Linux allows far
+/// more than one page, so an image with a very large environment is refused here and would run
+/// there.
 pub fn build_initial_stack(
     pid: ProcessId,
     img: &LoadedImage,
@@ -327,26 +438,29 @@ pub fn build_initial_stack(
 ) -> Result<u64, ElfError> {
     let page = crate::mm::PAGE_SIZE;
 
+    // Work out the size first. The writes below count down from the top of the page and trust
+    // that they stay inside it. Both parts are rounded up to 16 bytes, as they are there.
+    // Vector entries: argc + argv + NULL + envp + NULL + auxv*2 + {AT_NULL,0}.
+    let nwords = 1 + args.len() + 1 + envs.len() + 1 + AUXV_ENTRIES * 2 + 2;
+    let string_bytes: usize = args.iter().chain(envs).map(|s| s.len() + 1).sum();
+    let needed = (string_bytes + RANDOM_BYTES).next_multiple_of(16) + (nwords * 8).next_multiple_of(16);
+    if needed > page as usize {
+        return Err(ElfError::ArgsTooLarge);
+    }
+
     // Allocate + map the stack; remember the top page's frame so we can write the
     // initial data into it via the HHDM.
     let mut top_frame = None;
     for i in 0..ELF_STACK_PAGES {
-        let phys = crate::mm::frame::allocate_frame().ok_or(ElfError::OutOfFrames)?;
-        // SAFETY: fresh HHDM-mapped frame, exclusively owned.
-        unsafe {
-            core::ptr::write_bytes(phys.to_virt().as_mut_ptr::<u8>(), 0, page as usize);
-        }
         // Page i sits at ELF_STACK_TOP - (ELF_STACK_PAGES - i) * page; the last
         // iteration (i == PAGES-1) is the top page just below ELF_STACK_TOP.
         let v = ELF_STACK_TOP - ((ELF_STACK_PAGES - i) as u64) * page;
-        process::with_address_space(pid, |a| {
-            a.map_page(
-                VirtAddr::new(v),
-                phys,
-                PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
-            );
-        })
-        .ok_or(ElfError::NoAddressSpace)?;
+        let flags = PageFlags::OWNED
+            | PageFlags::PRESENT
+            | PageFlags::USER
+            | PageFlags::WRITABLE
+            | PageFlags::NO_EXECUTE;
+        let phys = map_new_page(pid, v, flags, |_| Ok(()))?;
         if i == ELF_STACK_PAGES - 1 {
             top_frame = Some((v, phys));
         }
@@ -387,7 +501,7 @@ pub fn build_initial_stack(
     }
     // AT_RANDOM: 16 bytes the C runtime uses to seed the stack canary. A fixed
     // pattern is fine here (no getrandom source in 5.0; 5.1 wires the real one).
-    sp -= 16;
+    sp -= RANDOM_BYTES as u64;
     let random_ptr = sp;
     put(sp, &[
         0x5a, 0x3c, 0x11, 0x9e, 0x7d, 0x42, 0xa8, 0x63,
@@ -397,7 +511,7 @@ pub fn build_initial_stack(
     sp &= !0xf;
 
     // 2. Compute the vector size and lay it out so the final rsp is 16-aligned.
-    let auxv: [(u64, u64); 7] = [
+    let auxv: [(u64, u64); AUXV_ENTRIES] = [
         (AT_PHDR, img.phdr_vaddr),
         (AT_PHENT, img.phentsize),
         (AT_PHNUM, img.phnum),
@@ -406,8 +520,6 @@ pub fn build_initial_stack(
         (AT_RANDOM, random_ptr),
         (AT_HWCAP, 0),
     ];
-    // Entries: argc + argv + NULL + envp + NULL + auxv*2 + {AT_NULL,0}.
-    let nwords = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + auxv.len() * 2 + 2;
     let vec_bytes = (nwords * 8) as u64;
     let mut rsp = sp - vec_bytes;
     rsp &= !0xf; // 16-byte aligned entry %rsp (the ABI contract at _start)
