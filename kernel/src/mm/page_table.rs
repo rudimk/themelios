@@ -153,6 +153,12 @@ pub fn kernel_address_space() -> AddressSpace {
     }
 }
 
+/// Physical address of the kernel's own root table.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))] // the x86_64 scheduler's fallback
+pub fn kernel_root_phys() -> u64 {
+    KERNEL_ROOT_PHYS.load(Ordering::Relaxed)
+}
+
 // --- PageTableEntry ---
 
 /// A single descriptor in any level of the hierarchy.
@@ -704,9 +710,11 @@ impl AddressSpace {
 
     /// Destroy this address space, freeing the table frames it owns.
     ///
-    /// Frees the intermediate tables this space owns and then the root frame. Does
-    /// **not** free the mapped pages themselves, nor any table shared with other
-    /// address spaces.
+    /// Frees the mapped pages marked [`PageFlags::OWNED`], the intermediate tables this
+    /// space owns and then the root frame. A page without that mark is left alone, because
+    /// a leaf entry says nothing else about who its frame belongs to: `SharedRegion` frames
+    /// are mapped into user spaces beside the ones a process owns. Tables shared with other
+    /// address spaces are left alone too.
     ///
     /// ## What "owns" means differs by architecture, and the shared bound was wrong
     ///
@@ -797,7 +805,15 @@ impl AddressSpace {
                     if !l2.entries[l2_idx].is_present() || l2.entries[l2_idx].is_huge() {
                         continue;
                     }
-                    frame::deallocate_frame(l2.entries[l2_idx].phys_addr());
+                    let l3_phys = l2.entries[l2_idx].phys_addr();
+                    // SAFETY: present, non-block descriptor ⇒ valid table frame.
+                    let l3: &PageTable = unsafe { &*l3_phys.as_ptr::<PageTable>() };
+                    for leaf in l3.entries.iter().filter(|e| e.is_present()) {
+                        if paging::flags_of(leaf.as_u64()).contains(PageFlags::OWNED) {
+                            frame::deallocate_frame(leaf.phys_addr());
+                        }
+                    }
+                    frame::deallocate_frame(l3_phys);
                 }
                 frame::deallocate_frame(l2_phys);
             }

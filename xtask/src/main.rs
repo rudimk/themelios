@@ -326,6 +326,7 @@ const SERVER_BINARIES: &[&str] = &[
     "ext2-server",
     "fstest-client",
     "net-server",
+    "cap-probe",
 ];
 
 /// The seven detached smoke crates, built as real ELFs rather than flat binaries.
@@ -1110,13 +1111,13 @@ impl std::fmt::Display for SuiteSerialError {
 
 /// Smallest `SUITE_SIZE` the source may declare: the Phase 8 result (55), plus 9.2's
 /// `test_userspace_fault_kills_task`, 9.3's two teardown tests, 9.4's
-/// `test_last_thread_exit_is_recorded`, `test_start_keeps_an_early_exit`, and the two hostile
-/// memory-call tests.
+/// `test_last_thread_exit_is_recorded`, `test_start_keeps_an_early_exit`, the two hostile
+/// memory-call tests, and 9.5's eleven.
 ///
 /// The kernel's own `TESTS + SKIPPED + ARCH_ONLY == SUITE_SIZE` assertion **re-balances**:
 /// lower `SUITE_SIZE` along with `TESTS` and it still holds. Raising this is how a phase
 /// that adds tests locks them in; lowering it needs a reason in the commit that does it.
-const RATCHET_MIN_SUITE_SIZE: usize = 62;
+const RATCHET_MIN_SUITE_SIZE: usize = 73;
 
 /// Most entries either `SKIPPED` list may hold. Zero since 8.10 reached parity.
 ///
@@ -3828,7 +3829,7 @@ fn render_manifest(out_dir: &Path, kernel_target: &str) -> String {
 ///
 /// Deliberately builds rather than checking whatever is lying in `target/`: a manifest
 /// check that passes because nothing was rebuilt is worth nothing. This is the check that
-/// covers the seven flat `.bin` servers, which have no ELF header for `elf_machine` to
+/// covers the eight flat `.bin` servers, which have no ELF header for `elf_machine` to
 /// read — the per-arch directory keeps the architectures apart structurally, and this
 /// keeps their *contents* honest.
 ///
@@ -4060,9 +4061,9 @@ mod tests {
                 elfs,
                 "{target}"
             );
-            // The seven flat servers are the same on both: they are `libthemelios`
+            // The eight flat servers are the same on both: they are `libthemelios`
             // consumers and nothing about them is architecture-specific.
-            assert_eq!(staged.iter().filter(|(_, is_elf)| !*is_elf).count(), 7, "{target}");
+            assert_eq!(staged.iter().filter(|(_, is_elf)| !*is_elf).count(), 8, "{target}");
         }
     }
 
@@ -4196,6 +4197,50 @@ mod tests {
             .unwrap()
             .join(rel);
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// Every provocation runs on both architectures and looks at the recovery counter
+    /// (Phase 9.5).
+    ///
+    /// Two ways a `test_fault_*` could stop meaning anything without failing. It could
+    /// provoke on one architecture alone, behind a `#[cfg]`. Or it could stop checking that
+    /// a fault was recovered, in which case a payload that provokes nothing would pass.
+    #[test]
+    fn fault_tests_run_everywhere_and_read_the_counter() {
+        let src = repo_file(super::TEST_RUNNER_RS);
+        let code: Vec<&str> =
+            src.lines().map(|l| l.split("//").next().unwrap().trim_end()).collect();
+
+        let mut names = Vec::new();
+        for (i, line) in code.iter().enumerate() {
+            let Some(rest) = line.strip_prefix("fn test_fault_") else { continue };
+            let name = format!("test_fault_{}", rest.split('(').next().unwrap());
+            let len = code[i..].iter().position(|l| *l == "}").expect("unterminated test");
+            let body = code[i..i + len].join("\n");
+            assert!(
+                !body.contains("cfg"),
+                "{name} differs by architecture: keep that to `RawCause`, so that the \
+                 provocation cannot be compiled out"
+            );
+            assert!(
+                body.contains("faults_recovered()"),
+                "{name} never reads faults_recovered(), so it cannot tell whether its \
+                 provocation provoked anything"
+            );
+            let before = code[..i].iter().rev().find(|l| !l.is_empty()).unwrap();
+            assert!(!before.starts_with("#[cfg"), "{name} is compiled on one architecture only");
+            names.push(name);
+        }
+        assert!(names.len() >= 6, "found only {names:?}; has the naming changed?");
+
+        for name in &names {
+            let at = code
+                .iter()
+                .position(|l| l.contains("TestCase {") && l.contains(&format!("\"{name}\"")))
+                .unwrap_or_else(|| panic!("{name} is not in the TESTS table"));
+            let before = code[..at].iter().rev().find(|l| !l.is_empty()).unwrap();
+            assert!(!before.contains("#[cfg"), "{name}'s TESTS entry is gated by {before}");
+        }
     }
 
     /// **The ratchet that defends Phase 8's result** — 55 tests, 0 skipped, at most one

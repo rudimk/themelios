@@ -141,6 +141,13 @@ impl PageFlags {
     /// Global page — the TLB entry survives a CR3 write. Requires CR4.PGE.
     pub const GLOBAL: Self = Self(1 << 8);
 
+    /// The frame belongs to the address space it is mapped in, which frees it when it is
+    /// destroyed (Phase 9.5). **Set it only for a frame mapped nowhere else.** Shared frames,
+    /// such as a `SharedRegion`'s, must not carry it.
+    ///
+    /// Bit 9, one of the three that the CPU ignores and leaves to the operating system.
+    pub const OWNED: Self = Self(1 << 9);
+
     /// No-execute (bit 63). Execution from this page faults. Requires EFER.NXE.
     pub const NO_EXECUTE: Self = Self(1 << 63);
 
@@ -195,6 +202,7 @@ impl core::fmt::Debug for PageFlags {
         flag("DIRTY", Self::DIRTY)?;
         flag("HUGE_PAGE", Self::HUGE_PAGE)?;
         flag("GLOBAL", Self::GLOBAL)?;
+        flag("OWNED", Self::OWNED)?;
         flag("NO_EXECUTE", Self::NO_EXECUTE)?;
         if first {
             write!(f, "(none)")?;

@@ -83,6 +83,11 @@ pub static FSTEST_CLIENT: &[u8] = server_blob!("fstest-client.bin");
 /// service's frame bridge (Phase 4.2).
 pub static NET_SERVER: &[u8] = server_blob!("net-server.bin");
 
+/// The capability probe (Phase 9.5): makes the syscall it is told to with the handle it is
+/// given, and replies with the raw result. Run by `test_cap_violations`.
+#[cfg_attr(not(feature = "test"), allow(dead_code))]
+pub static CAP_PROBE: &[u8] = server_blob!("cap-probe.bin");
+
 /// Phase 5.0 ELF loader smoke-test binary — a **real ELF** (not a flat binary),
 /// loaded by `crate::linux::elf` in `test_elf_exec`. Native ThemeliOS ABI.
 #[cfg_attr(not(feature = "test"), allow(dead_code))]

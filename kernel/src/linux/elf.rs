@@ -258,7 +258,7 @@ fn map_segment(pid: ProcessId, src: &dyn ByteSource, seg: &LoadSegment) -> Resul
     let last_page = (vend + page - 1) & !(page - 1);
 
     // W^X permissions: writable iff PF_W, executable iff PF_X.
-    let mut flags = PageFlags::PRESENT | PageFlags::USER;
+    let mut flags = PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER;
     if seg.flags & PF_W != 0 {
         flags = flags | PageFlags::WRITABLE;
     }
@@ -343,7 +343,7 @@ pub fn build_initial_stack(
             a.map_page(
                 VirtAddr::new(v),
                 phys,
-                PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
+                PageFlags::OWNED | PageFlags::PRESENT | PageFlags::USER | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
             );
         })
         .ok_or(ElfError::NoAddressSpace)?;

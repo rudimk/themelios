@@ -310,7 +310,7 @@ fn map_anon_pages(pid: process::ProcessId, vaddr: u64, pages: u64, flags: PageFl
             core::ptr::write_bytes(phys.to_virt().as_mut_ptr::<u8>(), 0, page as usize);
         }
         let ok = process::with_address_space(pid, |a| {
-            a.map_page(VirtAddr::new(vaddr + i * page), phys, flags);
+            a.map_page(VirtAddr::new(vaddr + i * page), phys, flags | PageFlags::OWNED);
         })
         .is_some();
         if !ok {
