@@ -274,6 +274,8 @@ impl BitmapFrameAllocator {
                         self.mark_allocated(i as u64);
                     }
                     self.free_count -= count;
+                    #[cfg(feature = "bench")]
+                    crate::bench::count_frames(count, self.free_count);
                     return Some(PhysAddr::new(run_start as u64 * PAGE_SIZE));
                 }
             } else {
@@ -307,6 +309,8 @@ impl BitmapFrameAllocator {
 
                 self.bitmap_slice_mut()[byte_idx] &= !(1 << bit);
                 self.free_count -= 1;
+                #[cfg(feature = "bench")]
+                crate::bench::count_frames(1, self.free_count);
 
                 return Some(PhysAddr::new(frame_idx as u64 * PAGE_SIZE));
             }

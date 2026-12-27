@@ -978,6 +978,8 @@ const FATAL_SIGNATURES: &[&str] = &[
     // halts, so without this scan a panic surfaced only as a 180 s timeout reading "may be
     // hung" — with the panic message sitting unread in a stream the harness never held.
     "KERNEL PANIC",
+    // A workload in the benchmark kernel that did not do what it should (`kernel/src/bench.rs`).
+    "[bench] FAILED",
     // amd64's unrecoverable-exception path (`arch/x86_64/idt.rs`): every vector but `#BP`.
     // The line the aarch64 list had no reason to carry and the one Phase 9 most needs seen:
     // until 9.2, a ring-3 fault on amd64 ends here.

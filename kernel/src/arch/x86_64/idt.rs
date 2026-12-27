@@ -469,6 +469,8 @@ extern "C" fn exception_handler(frame: &InterruptStackFrame) {
         // The scheduler checks is_initialized() internally, but we gate
         // here too to avoid even the function call overhead during early boot.
         if irq == 0 && sched::is_initialized() {
+            #[cfg(feature = "bench")]
+            crate::bench::enter_timer_schedule();
             sched::schedule();
         }
 

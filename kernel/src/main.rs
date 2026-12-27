@@ -141,7 +141,13 @@ mod shell;
 /// When built with `--features test`, the kernel runs self-tests instead of
 /// the interactive shell and exits QEMU with a pass/fail exit code.
 #[cfg(feature = "test")]
+// The benchmark kernel uses a few of its helpers and runs none of its tests.
+#[cfg_attr(feature = "bench", allow(dead_code, unused_imports))]
 mod test_runner;
+
+/// Counters and measured workloads for `cargo xtask bench`.
+#[cfg(feature = "bench")]
+mod bench;
 
 /// Capability system.
 /// The core security primitive of ThemeliOS. All resource access is mediated
@@ -565,8 +571,13 @@ fn kmain_x86_64() -> ! {
     #[cfg(feature = "test")]
     {
         println!();
-        println!("Running in test mode...");
-        test_runner::run_tests();
+        #[cfg(feature = "bench")]
+        bench::run();
+        #[cfg(not(feature = "bench"))]
+        {
+            println!("Running in test mode...");
+            test_runner::run_tests();
+        }
         // run_tests() exits QEMU — never returns
     }
 

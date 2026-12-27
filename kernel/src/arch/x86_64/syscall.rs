@@ -642,6 +642,9 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         frame.rax,
     );
 
+    #[cfg(feature = "bench")]
+    crate::bench::count_syscall(frame.rax);
+
     // Linux-personality processes (Phase 5.1) route their `syscall`s through the
     // Linux dispatch table — Linux syscall numbers collide with the native ones
     // (Linux `write`=1 vs native `SYS_SEND`=1), so the process's personality, not

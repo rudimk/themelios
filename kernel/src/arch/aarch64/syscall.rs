@@ -587,6 +587,9 @@ pub fn dispatch(frame: &mut SyscallFrame) {
     let a5 = frame.arg5();
     let pc = frame.user_pc();
 
+    #[cfg(feature = "bench")]
+    crate::bench::count_syscall(nr);
+
     // **Linux-personality processes route through the Linux table, before anything else
     // looks at the number** (Phase 8.9). The x86 dispatcher has had this since 5.1; this
     // is its aarch64 counterpart, and it is the switch that makes `mod linux` reachable

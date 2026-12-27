@@ -143,6 +143,12 @@ pub static CONFINE_SMOKE: &[u8] = server_blob!("confine-smoke.elf");
 #[cfg_attr(not(feature = "test"), allow(dead_code))]
 pub static FAULT_SMOKE: &[u8] = server_blob!("fault-smoke.elf");
 
+/// Load-generating container payload for `cargo xtask bench`. `argv[1]` selects the load
+/// (`memory`, `files` or `together`). Embedded only in the benchmark kernel, so that it adds
+/// nothing to the size of the normal one.
+#[cfg(feature = "bench")]
+pub static LOAD_SMOKE: &[u8] = server_blob!("load-smoke.elf");
+
 // --- Compile-time architecture check on the embedded ELFs ---
 //
 // `e_machine` lives at offset 18 of the ELF header, little-endian. Asserting it here means
@@ -192,3 +198,5 @@ const _: () = assert!(elf_machine(THREADS_SMOKE) == EXPECTED_E_MACHINE);
 const _: () = assert!(elf_machine(ISOLATION_SMOKE) == EXPECTED_E_MACHINE);
 const _: () = assert!(elf_machine(CONFINE_SMOKE) == EXPECTED_E_MACHINE);
 const _: () = assert!(elf_machine(FAULT_SMOKE) == EXPECTED_E_MACHINE);
+#[cfg(feature = "bench")]
+const _: () = assert!(elf_machine(LOAD_SMOKE) == EXPECTED_E_MACHINE);
