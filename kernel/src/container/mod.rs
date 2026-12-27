@@ -81,6 +81,12 @@ impl ByteSource for VfsByteSource {
         self.size
     }
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<(), ElfError> {
+        // `off` can come straight from the image, so a read past the end is refused here
+        // rather than passed on to the filesystem server.
+        match off.checked_add(buf.len()) {
+            Some(end) if end <= self.size => {}
+            _ => return Err(ElfError::TooSmall),
+        }
         // The VFS may return short reads; loop until `buf` is filled.
         let mut done = 0usize;
         while done < buf.len() {
