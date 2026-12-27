@@ -431,6 +431,19 @@ fn remap_flags() -> String {
     format!("--remap-path-prefix={cargo_home}=/cargo --remap-path-prefix={sysroot}=/rust")
 }
 
+/// The same remapping as [`remap_flags`], as arguments for a **kernel** build.
+///
+/// The kernel's panic locations carry the same absolute paths into `.rodata`, so without this
+/// its size depends on the length of the builder's home directory.
+///
+/// Passed through `--config` and not `RUSTFLAGS`, because `RUSTFLAGS` replaces the flags in
+/// `.cargo/config.toml` and the kernel's linker script is one of them. Cargo joins arrays
+/// given with `--config` to the ones in the file.
+fn kernel_remap_args(target: &str) -> [String; 2] {
+    let flags: Vec<String> = remap_flags().split(' ').map(|f| format!("{f:?}")).collect();
+    ["--config".to_string(), format!("target.{target}.rustflags=[{}]", flags.join(", "))]
+}
+
 /// The host paths that must not appear in a staged blob.
 ///
 /// Returned as a list so `verify_no_host_paths` can name which one leaked.
@@ -1473,6 +1486,7 @@ fn cmd_test_aarch64(root: &Path, target: &str) {
 
     let status = Command::new("cargo")
         .current_dir(root)
+        .args(kernel_remap_args(target))
         .args([
             "build",
             "--package", "themelios",
@@ -2279,6 +2293,7 @@ fn cmd_arm64_smoke(_args: &[String]) {
     println!("Building the aarch64 kernel for the boot smoke...");
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args("aarch64-unknown-none-softfloat"))
         .args([
             "build", "--package", "themelios", "--target", "aarch64-unknown-none-softfloat",
             BUILD_STD, BUILD_STD_FEATURES,
@@ -2400,6 +2415,7 @@ fn cmd_arm64_shell_smoke(_args: &[String]) {
     println!("Building the aarch64 kernel for the filesystem smoke...");
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args("aarch64-unknown-none-softfloat"))
         .args([
             "build", "--package", "themelios", "--target", "aarch64-unknown-none-softfloat",
             BUILD_STD, BUILD_STD_FEATURES,
@@ -3264,6 +3280,7 @@ fn cmd_build(args: &[String]) {
     //   (memcpy, memset, etc.) that the compiler may generate calls to.
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args(target))
         .args([
             "build",
             "--package", "themelios",
@@ -3464,6 +3481,7 @@ fn cmd_test(args: &[String]) {
     // Build the kernel with the test feature enabled.
     let status = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args(target))
         .args([
             "build",
             "--package", "themelios",
@@ -3762,6 +3780,7 @@ fn cmd_arm64_gate(_args: &[String]) {
     println!("Compiling the kernel for aarch64-unknown-none-softfloat (arm64 kernel gate)...");
     let kstatus = Command::new("cargo")
         .current_dir(&root)
+        .args(kernel_remap_args("aarch64-unknown-none-softfloat"))
         .args([
             "build",
             "--package", "themelios",
