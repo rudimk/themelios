@@ -182,6 +182,7 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_readonly_mount_opens_readonly_files", func: test_readonly_mount_opens_readonly_files },
     TestCase { name: "test_malformed_elf_is_refused", func: test_malformed_elf_is_refused },
     TestCase { name: "test_oversized_args_are_refused", func: test_oversized_args_are_refused },
+    TestCase { name: "test_failed_load_leaves_no_process", func: test_failed_load_leaves_no_process },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -307,7 +308,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 76;
+const SUITE_SIZE: usize = 77;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -7522,6 +7523,47 @@ fn test_oversized_args_are_refused() -> Result<(), &'static str> {
         if build(args, envs) != Err(ElfError::ArgsTooLarge) {
             return Err("arguments larger than the stack page were not refused");
         }
+    }
+    Ok(())
+}
+
+/// An image that cannot be loaded leaves no process behind.
+///
+/// The process is created before the image is checked, and its pid is returned only on
+/// success. So when a load failed, the process and every page mapped for it stayed for good.
+///
+/// The image's program is valid and its arguments are too long, which is the last thing that
+/// can go wrong: by then the whole program has been mapped.
+fn test_failed_load_leaves_no_process() -> Result<(), &'static str> {
+    use crate::container::{self, RunError};
+    use crate::linux::{self, elf::{ElfError, SliceSource}};
+    use crate::process::{self, embedded};
+
+    let long = "x".repeat(5000);
+    let mount = shared_ext2_mount()?;
+    let before = process::process_count();
+
+    let config = alloc::format!(r#"{{"config":{{"Entrypoint":["/init"],"Cmd":["{}"]}}}}"#, long);
+    let layer = make_tar(&[("init", embedded::ELF_SMOKE, b'0')]);
+    let manifest = br#"[{"Config":"config.json","Layers":["layer.tar"]}]"#;
+    let bundle = make_tar(&[
+        ("manifest.json", manifest, b'0'),
+        ("config.json", config.as_bytes(), b'0'),
+        ("layer.tar", &layer, b'0'),
+    ]);
+    match container::create(&bundle, mount) {
+        Err(RunError::Load(ElfError::ArgsTooLarge)) => {}
+        _ => return Err("the image was not refused for its arguments (test is vacuous)"),
+    }
+    if process::process_count() != before {
+        return Err("a container that could not be created left its process behind");
+    }
+
+    if linux::exec_elf("failed-load", &SliceSource(embedded::ELF_SMOKE), &[&long], &[]).is_ok() {
+        return Err("exec_elf accepted arguments that do not fit");
+    }
+    if process::process_count() != before {
+        return Err("exec_elf failed and left its process behind");
     }
     Ok(())
 }

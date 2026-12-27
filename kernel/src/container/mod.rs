@@ -189,10 +189,12 @@ pub fn create_with_argv(bundle: &[u8], mount: u64) -> Result<(ProcessId, Vec<Str
 /// syscalls are clamped to the subtree; `None` roots it at the mount root.
 ///
 /// **Fail-closed (Momus M1):** the process's `rootfs_mount` **and** `rootfs_base`
-/// are set together, before any fallible assembly step. So if assembly or the ELF
-/// load fails, the (unstarted) process is left *confined-but-broken*, never
-/// mount-rooted — a caller that ignored the error and started it would get a
-/// container that can see nothing, not one that escaped its base.
+/// are set together, before any fallible assembly step, so the process is never
+/// mount-rooted.
+///
+/// **On failure the process is destroyed.** The caller gets no pid back, so nobody else could
+/// do it, and a node offered one bad image after another would run out of memory. The files
+/// already written under `base` do stay on the mount.
 pub fn create_confined(
     bundle: &[u8],
     mount: u64,
@@ -208,7 +210,24 @@ pub fn create_confined(
         process::set_rootfs_base(pid, String::from(b));
     }
 
-    assemble_rootfs(mount, base, &image)?;
+    match prepare(pid, &image, mount, base) {
+        Ok(argv) => Ok((pid, argv)),
+        Err(e) => {
+            process::destroy_process(pid);
+            Err(e)
+        }
+    }
+}
+
+/// The part of [`create_confined`] that can fail once the process exists: write the rootfs,
+/// load the entrypoint and build its stack. Returns the resolved argv.
+fn prepare(
+    pid: ProcessId,
+    image: &oci::Image,
+    mount: u64,
+    base: Option<&str>,
+) -> Result<Vec<String>, RunError> {
+    assemble_rootfs(mount, base, image)?;
 
     // Entrypoint binary path + argv (entrypoint then cmd); fall back to cmd alone.
     let mut argv: Vec<String> = Vec::new();
@@ -233,7 +252,7 @@ pub fn create_confined(
     process::set_user_entry(pid, img.entry, rsp);
     process::set_personality(pid, Personality::Linux);
     process::set_cwd(pid, image.config.cwd.clone());
-    Ok((pid, argv))
+    Ok(argv)
 }
 
 /// Start a container process created by [`create`] (spawns its ring-3 task).

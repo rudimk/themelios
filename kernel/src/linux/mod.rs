@@ -44,8 +44,16 @@ pub fn exec_elf(
     envs: &[&str],
 ) -> Result<ProcessId, ElfError> {
     let (pid, _) = process::create_process(name, None);
-    let img = elf::load_into(pid, src)?;
-    let rsp = elf::build_initial_stack(pid, &img, args, envs)?;
+    let loaded = elf::load_into(pid, src)
+        .and_then(|img| Ok((elf::build_initial_stack(pid, &img, args, envs)?, img)));
+    let (rsp, img) = match loaded {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            // The caller gets no pid back, so nothing else could free what was mapped.
+            process::destroy_process(pid);
+            return Err(e);
+        }
+    };
     // Record the per-process entry so the generic trampoline can `iretq` to it —
     // an ELF's entry and initial %rsp vary per image, unlike the servers' fixed
     // load address.
