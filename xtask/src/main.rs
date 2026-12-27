@@ -329,7 +329,7 @@ const SERVER_BINARIES: &[&str] = &[
     "cap-probe",
 ];
 
-/// The seven detached smoke crates, built as real ELFs rather than flat binaries.
+/// The eight detached smoke crates, built as real ELFs rather than flat binaries.
 ///
 /// Kept as a named list so `build_servers` and the hash manifest walk the same set; they
 /// used to be six open-coded calls, which is how a list drifts from the thing that checks
@@ -342,6 +342,7 @@ const SERVER_ELFS_X86: &[&str] = &[
     "isolation-smoke",  // 5.7 container-isolation test
     "confine-smoke",    // 6.1b rootfs-confinement test
     "fault-smoke",      // 9.4 fault provocations, selected by argv[1]
+    "load-smoke",       // 9.6 benchmark loads, selected by argv[1]
 ];
 
 /// The detached smoke crates that build for **aarch64** — all of them, since Phase 8.9.
@@ -364,6 +365,7 @@ const SERVER_ELFS_ARM64: &[&str] = &[
     "isolation-smoke",
     "confine-smoke",
     "fault-smoke",
+    "load-smoke",
 ];
 
 /// The detached smoke crates to build for a given kernel target.
@@ -4063,11 +4065,12 @@ mod tests {
     #[test]
     fn staged_set_is_complete() {
         for (target, elfs) in [
-            ("x86_64-unknown-none", 7),
-            // Seven on both since 9.4 added `fault-smoke`. Six on both as of 8.9, which wrote
+            ("x86_64-unknown-none", 8),
+            // Eight on both since 9.6 added `load-smoke`, and seven since 9.4 added
+            // `fault-smoke`. Six on both as of 8.9, which wrote
             // the five Linux-personality crates' aarch64 `_start` routines; it was 1 from 8.5c
             // to 8.8.
-            ("aarch64-unknown-none-softfloat", 7),
+            ("aarch64-unknown-none-softfloat", 8),
         ] {
             let staged = super::staged_artifacts(target);
             assert_eq!(
