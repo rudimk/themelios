@@ -820,7 +820,9 @@ corrections are: a reader should be able to see which claims survived contact wi
   kernel's instruction count could move them by a tick, so they should not get a zero-width band.
 - **D24 (9.6).** "Peak across the suite" is measured across the bench's own container workloads and
   not across the test suite, which runs once and so could only give a single sample. Kernel heap
-  bytes per container vary by a few dozen between rounds and are reported as `unusable`.
+  bytes per container are not steady: most samples agree to within a few bytes, but one round
+  in five can be over 8 KB higher. They are `unusable` in any run where the samples differ, and
+  usable by luck in some others, so 9.7 should not track them.
 - **D25 (9.6).** Found while measuring, not fixed: **allocating one frame on aarch64 takes about
   20 ms under TCG** (ten took 203 ms). `allocate_frame` scans its bitmap from physical address 0
   every time, and `virt` has no RAM below 1 GiB, so each call first reads 32 KiB of zeros in a
