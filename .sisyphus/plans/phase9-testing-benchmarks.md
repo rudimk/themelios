@@ -490,6 +490,9 @@ existing boot self-test's timing bound is calibrated against it and switching wo
 invalidate them for no gain — counts do not care about optimisation level. Recorded here
 because v1 left it unstated and either choice has consequences.
 
+**Status: implemented.** Ten runs per architecture are in `xtask/bench-stability.md`. Deviations
+D23–D25 below.
+
 ### 9.7 — Baseline and gate (M2)
 
 Band is **zero-width for count metrics**; a size metric gets `max(3 × measured IQR, 2%)`
@@ -807,3 +810,19 @@ corrections are: a reader should be able to see which claims survived contact wi
   table-driven test, `test_cap_violations` (340 refusals), rather than one `cap_violation_*` per
   type. `test_dead_processes_leave_no_frames` also provokes faults, one per round, so 5 of the
   14 in `EXPECTED_FAULTS_RECOVERED` are not from a `test_fault_*`.
+- **D23 (9.6).** The bench boots twice, which the text above does not say. Context switches do not
+  repeat under QEMU's ordinary clock, because the timer interrupts wherever it likes. They do
+  under `-icount`, but only while no timer interrupt lands inside the workload, since where one
+  lands depends on how many instructions ran before it. So a switch count is `unusable` if the
+  timer made any of the switches, even when every sample agrees. Containers take longer than a
+  tick and have no switch count. **For 9.7:** the fairness metrics also come from the `-icount`
+  boot and are made of timer switches by definition. They have been steady, but a change to the
+  kernel's instruction count could move them by a tick, so they should not get a zero-width band.
+- **D24 (9.6).** "Peak across the suite" is measured across the bench's own container workloads and
+  not across the test suite, which runs once and so could only give a single sample. Kernel heap
+  bytes per container vary by a few dozen between rounds and are reported as `unusable`.
+- **D25 (9.6).** Found while measuring, not fixed: **allocating one frame on aarch64 takes about
+  20 ms under TCG** (ten took 203 ms). `allocate_frame` scans its bitmap from physical address 0
+  every time, and `virt` has no RAM below 1 GiB, so each call first reads 32 KiB of zeros in a
+  debug build. It is probably a large part of why that suite takes over ten minutes. Starting
+  the scan at the first usable frame would fix it.
