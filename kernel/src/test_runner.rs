@@ -181,6 +181,7 @@ static TESTS: &[TestCase] = &[
     TestCase { name: "test_doomed_task_never_runs", func: test_doomed_task_never_runs },
     TestCase { name: "test_readonly_mount_opens_readonly_files", func: test_readonly_mount_opens_readonly_files },
     TestCase { name: "test_malformed_elf_is_refused", func: test_malformed_elf_is_refused },
+    TestCase { name: "test_oversized_args_are_refused", func: test_oversized_args_are_refused },
 ];
 
 /// Tests the running architecture cannot execute, with the reason.
@@ -306,7 +307,7 @@ static ARCH_ONLY: &[ArchOnlyTest] = &[];
 /// while also running the test. Neither can actually reach the totals line — the assertion
 /// at the top of [`run_tests`] fires first — which is the point: the drift is reported as
 /// itself rather than as a plausible wrong number nobody compares across the two CI jobs.
-const SUITE_SIZE: usize = 75;
+const SUITE_SIZE: usize = 76;
 
 /// Run all tests and stop the machine with a verdict the harness can read.
 ///
@@ -7474,6 +7475,53 @@ fn test_malformed_elf_is_refused() -> Result<(), &'static str> {
     process::destroy_process(pid);
     if !loaded {
         return Err("the unmodified image was refused (every case above is vacuous)");
+    }
+    Ok(())
+}
+
+/// Arguments or environment too large for the initial stack page are refused.
+///
+/// Both come from the image's config, so they can be any length. The kernel writes them
+/// downwards from the top of one page, and used to carry on past the bottom of it, which
+/// panicked on the subtraction.
+///
+/// The longest argument that fits is tried as well, and must leave the stack pointer exactly
+/// at the bottom of the page. That pins the limit from both sides: one that is too generous
+/// writes outside the page, and one that is too strict refuses images that would have worked.
+fn test_oversized_args_are_refused() -> Result<(), &'static str> {
+    use crate::linux::elf::{build_initial_stack, ElfError, LoadedImage};
+    use crate::process;
+
+    // The page holds the string and its NUL, 16 random bytes, and 20 words of vector: argc,
+    // one argument, two NULLs, and eight auxv pairs.
+    const LONGEST: usize = 4096 - 20 * 8 - 16 - 1;
+
+    let image = LoadedImage { entry: 0, phdr_vaddr: 0, phentsize: 0, phnum: 0 };
+    let text = "x".repeat(2 * 4096);
+    let build = |args: &[&str], envs: &[&str]| {
+        let (pid, _) = process::create_process("oversized-args", None);
+        let result = build_initial_stack(pid, &image, args, envs);
+        process::destroy_process(pid);
+        result
+    };
+
+    match build(&[&text[..LONGEST]], &[]) {
+        Ok(sp) if sp % 4096 == 0 => {}
+        Ok(_) => return Err("the longest argument did not fill the page (LONGEST is wrong)"),
+        Err(_) => return Err("an argument that fits in the page was refused"),
+    }
+    let many = [""; 600];
+    let too_large: &[(&[&str], &[&str])] = &[
+        (&[&text[..LONGEST + 1]], &[]),
+        (&[&text], &[]),
+        (&["init"], &[&text]),
+        // Short strings, whose pointers alone are more than a page.
+        (&many, &[]),
+    ];
+    for (args, envs) in too_large {
+        if build(args, envs) != Err(ElfError::ArgsTooLarge) {
+            return Err("arguments larger than the stack page were not refused");
+        }
     }
     Ok(())
 }

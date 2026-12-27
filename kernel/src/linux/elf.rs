@@ -91,6 +91,11 @@ const ELF_STACK_TOP: u64 = 0x0000_7FFF_FFF0_0000;
 /// in the top page; the rest is runtime stack.
 const ELF_STACK_PAGES: usize = 32;
 
+/// How many auxv entries [`build_initial_stack`] writes, not counting the final `AT_NULL`.
+const AUXV_ENTRIES: usize = 7;
+/// How many bytes `AT_RANDOM` points at.
+const RANDOM_BYTES: usize = 16;
+
 /// Lowest address a segment may use: 64 KiB, the limit Linux applies by default. It keeps the
 /// page at address 0 unmapped, so that following a null pointer is a fault.
 const IMAGE_MIN: u64 = 0x1_0000;
@@ -137,6 +142,8 @@ pub enum ElfError {
     TooLarge,
     /// The entry point is not inside an executable segment.
     BadEntry,
+    /// The arguments and environment do not fit in the top page of the stack.
+    ArgsTooLarge,
     /// Ran out of physical frames while mapping.
     OutOfFrames,
     /// The target process has no address space.
@@ -418,8 +425,11 @@ fn map_segment(pid: ProcessId, src: &dyn ByteSource, seg: &LoadSegment) -> Resul
 ///       (alignment padding)
 ///       argv/envp string data, AT_RANDOM bytes   (near the top of the stack)
 /// ```
-/// Everything fits comfortably in the top stack page, which we write through the
-/// frame's HHDM alias (the process's own address space isn't active here).
+/// All of it goes in the top stack page, which we write through the frame's HHDM alias (the
+/// process's own address space isn't active here). The strings come from the image's config,
+/// so they can be any length: more than fits is [`ElfError::ArgsTooLarge`]. Linux allows far
+/// more than one page, so an image with a very large environment is refused here and would run
+/// there.
 pub fn build_initial_stack(
     pid: ProcessId,
     img: &LoadedImage,
@@ -427,6 +437,16 @@ pub fn build_initial_stack(
     envs: &[&str],
 ) -> Result<u64, ElfError> {
     let page = crate::mm::PAGE_SIZE;
+
+    // Work out the size first. The writes below count down from the top of the page and trust
+    // that they stay inside it. Both parts are rounded up to 16 bytes, as they are there.
+    // Vector entries: argc + argv + NULL + envp + NULL + auxv*2 + {AT_NULL,0}.
+    let nwords = 1 + args.len() + 1 + envs.len() + 1 + AUXV_ENTRIES * 2 + 2;
+    let string_bytes: usize = args.iter().chain(envs).map(|s| s.len() + 1).sum();
+    let needed = (string_bytes + RANDOM_BYTES).next_multiple_of(16) + (nwords * 8).next_multiple_of(16);
+    if needed > page as usize {
+        return Err(ElfError::ArgsTooLarge);
+    }
 
     // Allocate + map the stack; remember the top page's frame so we can write the
     // initial data into it via the HHDM.
@@ -481,7 +501,7 @@ pub fn build_initial_stack(
     }
     // AT_RANDOM: 16 bytes the C runtime uses to seed the stack canary. A fixed
     // pattern is fine here (no getrandom source in 5.0; 5.1 wires the real one).
-    sp -= 16;
+    sp -= RANDOM_BYTES as u64;
     let random_ptr = sp;
     put(sp, &[
         0x5a, 0x3c, 0x11, 0x9e, 0x7d, 0x42, 0xa8, 0x63,
@@ -491,7 +511,7 @@ pub fn build_initial_stack(
     sp &= !0xf;
 
     // 2. Compute the vector size and lay it out so the final rsp is 16-aligned.
-    let auxv: [(u64, u64); 7] = [
+    let auxv: [(u64, u64); AUXV_ENTRIES] = [
         (AT_PHDR, img.phdr_vaddr),
         (AT_PHENT, img.phentsize),
         (AT_PHNUM, img.phnum),
@@ -500,8 +520,6 @@ pub fn build_initial_stack(
         (AT_RANDOM, random_ptr),
         (AT_HWCAP, 0),
     ];
-    // Entries: argc + argv + NULL + envp + NULL + auxv*2 + {AT_NULL,0}.
-    let nwords = 1 + argv_ptrs.len() + 1 + envp_ptrs.len() + 1 + auxv.len() * 2 + 2;
     let vec_bytes = (nwords * 8) as u64;
     let mut rsp = sp - vec_bytes;
     rsp &= !0xf; // 16-byte aligned entry %rsp (the ABI contract at _start)
